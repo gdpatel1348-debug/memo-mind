@@ -41,3 +41,7 @@ CREATE TABLE IF NOT EXISTS meeting_agent_reviews(
   source_digest TEXT NOT NULL,
   result TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS sessions_owner ON sessions(owner);
+CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires);
+CREATE TABLE IF NOT EXISTS auth_attempts(bucket TEXT PRIMARY KEY,total INTEGER NOT NULL,expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS auth_attempts_expiry ON auth_attempts(expires);

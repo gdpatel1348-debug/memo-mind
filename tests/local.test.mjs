@@ -6,6 +6,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
+import { DatabaseSync } from 'node:sqlite';
+import { scryptSync } from 'node:crypto';
 
 let temp,child,base;
 before(async()=>{
@@ -54,11 +56,12 @@ test('account isolation, source preservation, reviewed commitments, export and s
   assert.deepEqual((await call(ref,{cookie})).data.agentReview,review.data.review);
   assert.equal((await call(ref+'/export',{cookie})).status,409);
   const revised=segments.map((s,i)=>i?s:{...s,text:'I may need ₹3 lakh within two years.'});
-  const saved=await call(ref+'/review',{cookie,data:{segments:revised,revision:1,approve:false,note:'Saved draft note.'}});
+  const saved=await call(ref+'/review',{cookie,data:{segments:[{...revised[0],review:false}, {...revised[1],text:'',review:false}],revision:1,approve:false,note:'Saved draft note.'}});
   assert.equal(saved.status,200);
   assert.deepEqual(saved.data.agentReview,review.data.review);
   assert.equal(saved.data.agentReviewStale,true);
   assert.equal((await call(ref,{cookie})).data.draftNote,'Saved draft note.');
+  assert.equal(saved.data.segments[1].needsText,true);
   const approval={segments:revised,revision:saved.data.revision,approve:true,note:'Client may need ₹3 lakh within two years.'};
   assert.equal((await call(ref+'/review',{cookie,data:{...approval,segments:revised.map(s=>({...s,review:false}))}})).status,422);
   const approved=await call(ref+'/review',{cookie,data:approval});
@@ -85,4 +88,34 @@ test('account isolation, source preservation, reviewed commitments, export and s
   assert.equal((await call('logout',{cookie,data:{}})).status,200);
   assert.equal((await call('workspace',{cookie})).status,401);
   assert.equal((await call('login',{data:{email:'adviser@example.test',password:'test-password-123'}})).status,200);
+});
+
+test('password changes verify the current password and revoke every local session',async()=>{
+  const email='password-test@example.test',password='original-password-42',next='replacement-password-42';
+  const account=await call('signup',{data:{name:'Password Test',email,password}});
+  assert.equal(account.status,201);
+  const other=await call('login',{data:{email,password}});
+  assert.equal(other.status,200);
+  const endpoint='password';
+  assert.equal((await call(endpoint,{cookie:account.cookie,data:{currentPassword:'incorrect-password-42',newPassword:next}})).status,401);
+  assert.equal((await call('workspace',{cookie:other.cookie})).status,200);
+  assert.equal((await call(endpoint,{cookie:account.cookie,data:{currentPassword:password,newPassword:next}})).status,200);
+  assert.equal((await call('workspace',{cookie:account.cookie})).status,401);
+  assert.equal((await call('workspace',{cookie:other.cookie})).status,401);
+  assert.equal((await call('login',{data:{email,password}})).status,401);
+  assert.equal((await call('login',{data:{email,password:next}})).status,200);
+});
+
+test('existing SQLite accounts can sign in and upgrade their stored hash',async()=>{
+  const db=new DatabaseSync(join(temp,'memomind.sqlite'));
+  const password='legacy-test-password-42',email='legacy@example.test',salt='synthetic-legacy-salt';
+  const legacy=scryptSync(password,salt,64).toString('hex');
+  try{
+    db.prepare('INSERT INTO users (id,email,name,salt,password) VALUES (?,?,?,?,?)').run('legacy-owner',email,'Legacy User',salt,legacy);
+    assert.equal((await call('login',{data:{email,password}})).status,200);
+    const stored=db.prepare('SELECT salt,password FROM users WHERE id=?').get('legacy-owner');
+    assert.match(stored.salt,/^v2:/);
+    assert.notEqual(stored.password,legacy);
+    assert.equal((await call('login',{data:{email,password}})).status,200);
+  }finally{db.close();}
 });

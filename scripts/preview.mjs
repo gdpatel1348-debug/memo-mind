@@ -2,8 +2,8 @@ import { reviewMeeting } from './meeting-review.mjs';
 import { createLiveWorker } from './live-worker.mjs';
 import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, randomUUID, createHash, scrypt, timingSafeEqual, createCipheriv, createDecipheriv } from 'node:crypto';
-import { promisify } from 'node:util';
+import { randomBytes, randomUUID, createHash, createCipheriv, createDecipheriv } from 'node:crypto';
+import { hashPassword, verifyPassword } from './passwords.mjs';
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile, rm, mkdtemp, stat } from 'node:fs/promises';
 import { resolve, join, extname } from 'node:path';
@@ -14,6 +14,12 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const local = resolve(process.env.MEMOMIND_DATA_DIR || join(root,'.local'));
 const port = Number(process.argv[2] || process.env.PORT || 3000);
 const origin = 'http://localhost:' + port;
+const configuredOrigin=process.env.MEMOMIND_HTTPS_ORIGIN;
+const siteOrigin=configuredOrigin?new URL(configuredOrigin):new URL(origin);
+if(configuredOrigin&&(siteOrigin.protocol!=='https:'||siteOrigin.origin!==configuredOrigin)) {
+  throw new Error('MEMOMIND_HTTPS_ORIGIN must be a bare HTTPS origin.');
+}
+const sessionLifetime=8*60*60;
 const python = process.env.MEMOMIND_PYTHON || join(local, process.platform === 'win32' ? 'speech/Scripts/python.exe' : 'speech/bin/python');
 const speechModel = process.env.MEMOMIND_WHISPER_MODEL || 'base';
 const voiceModel = join(local,'speaker.onnx');
@@ -29,7 +35,6 @@ if(!db.prepare('PRAGMA table_info(audit)').all().some(column=>column.name==='rea
 const captions=createLiveWorker(python,join(root,'scripts/live_speech.py'),speechModel,voiceModel);
 const source = await readFile(join(root,'public/samples/review.wav'));
 const hash = value => createHash('sha256').update(value).digest('hex');
-const derive = promisify(scrypt);
 const now = () => new Date().toISOString();
 const id = () => randomUUID();
 const query = (sql,...args) => db.prepare(sql).all(...args);
@@ -203,16 +208,30 @@ function shiftSpans(spans,offset) {
 function saveSpans(ref,spans) {
   run('INSERT INTO speech_activity VALUES (?,?) ON CONFLICT(meeting) DO UPDATE SET spans=excluded.spans',ref,JSON.stringify(spans));
 }
-const loginAttempts=new Map();
-function limitLogin(req) {
-  const key=req.socket.remoteAddress, time=Date.now();
-  const value=loginAttempts.get(key)||{until:time+60000,count:0};
-  if(value.until<=time){value.until=time+60000;value.count=0;}
-  if(++value.count>12) fail(429,'Wait a minute before trying again.');
-  loginAttempts.set(key,value);
+function limitAuth(bucket,limit) {
+  const time=Date.now();
+  const key=hash(bucket);
+  run('DELETE FROM auth_attempts WHERE expires<=?',time);
+  const row=db.prepare('INSERT INTO auth_attempts VALUES (?,1,?) ON CONFLICT(bucket) DO UPDATE SET total=total+1 RETURNING total,expires').get(key,time+60_000);
+  if(row.total>limit) fail(429,'Wait a minute before trying again.');
+}
+function passwordInput(value) {
+  if(typeof value!=='string'||value.length<12||value.length>128) fail(422,'Use a password with 12 to 128 characters.');
+  return value;
 }
 function cookie(req){return /(?:^|;\s*)mm_session=([a-f0-9]{64})(?:;|$)/.exec(req.headers.cookie||'')?.[1]||'';}
 function session(req){return find('SELECT u.id,u.email,u.name, u.voice IS NOT NULL AS enrolled FROM sessions s JOIN users u ON u.id=s.owner WHERE s.token=? AND s.expires>?',hash(cookie(req)),Date.now());}
+function sessionCookie(res,token,maxAge) {
+  res.setHeader('set-cookie','mm_session='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age='+maxAge+(configuredOrigin?'; Secure':''));
+}
+function startSession(req,res,owner) {
+  const token=randomBytes(32).toString('hex');
+  txn(()=>{
+    run('DELETE FROM sessions WHERE token=? OR expires<=?',hash(cookie(req)),Date.now());
+    run('INSERT INTO sessions VALUES (?,?,?)',hash(token),owner,Date.now()+sessionLifetime*1000);
+  });
+  sessionCookie(res,token,sessionLifetime);
+}
 function sample(user) {
   const client=id(),ref=id(),date=now();
   const rows=[
@@ -240,39 +259,61 @@ function media(res,req,bytes,type) {
 
 async function api(req,res,url) {
   const p=url.pathname,m=req.method;
-  if(m!=='GET'&&m!=='HEAD'&&req.headers.origin!==origin) fail(403,'Open MemoMind from its localhost address.');
+  if(m!=='GET'&&m!=='HEAD'&&req.headers.origin!==siteOrigin.origin) fail(403,'Open MemoMind from its configured address.');
   if(p==='/api/v1/health'&&m==='GET') return send(res,200,{status:'ok',database:'local',speech:await speechReady()?'ready':'setup',speechModel,detailed: Boolean(await stat(join(local,'asr-small.ready')).catch(()=>null)),voice: Boolean(await stat(voiceModel).catch(()=>null))});
   if(p==='/api/v1/session'&&m==='GET') return send(res,200,{user:session(req)||null});
   if((p==='/api/v1/signup'||p==='/api/v1/login')&&m==='POST') {
-    limitLogin(req);
+    limitAuth('auth:all',30);
     const data=await json(req);
     const email=clean(data.email,254).toLowerCase();
     if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(422,'Enter a valid email.');
-    const password=data.password;
-    if(typeof password!=='string'||password.length<12||password.length>128) fail(422,'Use a password with 12 to 128 characters.');
+    const password=passwordInput(data.password);
+    limitAuth('auth:email:'+email,8);
     const signup=p.endsWith('signup');
     let user=find('SELECT * FROM users WHERE email=?',email);
     if(signup) {
       if(user) fail(409,'This email already has an account.');
-      const name=clean(data.name,100), salt=randomBytes(16).toString('hex');
-      const derived=(await derive(password,salt,64)).toString('hex');
+      const name=clean(data.name,100),{salt,passwordHash}=await hashPassword(password);
       user={id:id(),name,email};
-      try{txn(()=>{run('INSERT INTO users (id,email,name,salt,password) VALUES (?,?,?,?,?)',user.id,email,name,salt,derived);sample(user.id);});}
+      try{txn(()=>{run('INSERT INTO users (id,email,name,salt,password) VALUES (?,?,?,?,?)',user.id,email,name,salt,passwordHash);sample(user.id);});}
       catch(e){if(find('SELECT id FROM users WHERE email=?',email)) fail(409,'This email already has an account.');throw e;}
     } else {
-      const candidate=await derive(password,user?.salt||'invalid-account-timing-pad',64);
-      if(!user||!timingSafeEqual(candidate,Buffer.from(user.password,'hex'))) fail(401,'Email or password is incorrect.');
+      if(!await verifyPassword(password,user)) fail(401,'Email or password is incorrect.');
+      if(!user.salt.startsWith('v2:')){
+        const {salt,passwordHash}=await hashPassword(password);
+        if(!run('UPDATE users SET salt=?,password=? WHERE id=? AND password=?',salt,passwordHash,user.id,user.password).changes) {
+          fail(409,'Credentials changed. Sign in again.');
+        }
+      } else if(!find('SELECT id FROM users WHERE id=? AND password=?',user.id,user.password)) {
+        fail(409,'Credentials changed. Sign in again.');
+      }
     }
-    const token=randomBytes(32).toString('hex');
-    txn(()=>{run('DELETE FROM sessions WHERE token=? OR expires<=?',hash(cookie(req)),Date.now());run('INSERT INTO sessions VALUES (?,?,?)',hash(token),user.id,Date.now()+28800000);});
-    res.setHeader('set-cookie','mm_session='+token+'; HttpOnly; SameSite=Strict; Path=/; Max-Age=28800');
+    startSession(req,res,user.id);
     return send(res,signup?201:200,{user:{id:user.id,name:user.name,email:user.email,enrolled:Boolean(user.voice)}});
   }
   const account=session(req);
   if(!account) fail(401,'Sign in to access your workspace.');
   const user=account.id;
   if(p==='/api/v1/logout'&&m==='POST'){
-    run('DELETE FROM sessions WHERE token=?',hash(cookie(req)));res.setHeader('set-cookie','mm_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0');
+    run('DELETE FROM sessions WHERE token=?',hash(cookie(req)));sessionCookie(res,'',0);
+    return send(res,200,{ok:true});
+  }
+  if(p==='/api/v1/password'&&m==='POST'){
+    limitAuth('password:'+user,5);
+    const data=await json(req);
+    const current=passwordInput(data.currentPassword),next=passwordInput(data.newPassword);
+    const credentials=find('SELECT salt,password FROM users WHERE id=?',user);
+    if(!await verifyPassword(current,credentials)) fail(401,'Current password is incorrect.');
+    if(next===current) fail(422,'Choose a different password.');
+    const {salt,passwordHash}=await hashPassword(next);
+    txn(()=>{
+      if(!session(req)||!run('UPDATE users SET salt=?,password=? WHERE id=? AND password=?',salt,passwordHash,user,credentials.password).changes) {
+        fail(409,'Credentials changed. Sign in again.');
+      }
+      run('DELETE FROM sessions WHERE owner=?',user);
+      audit(user,'Password changed');
+    });
+    sessionCookie(res,'',0);
     return send(res,200,{ok:true});
   }
   if(p==='/api/v1/workspace'&&m==='GET') return send(res,200,views(user));
@@ -543,9 +584,9 @@ createServer(async(req,res)=>{
   res.setHeader('permissions-policy','microphone=(self), camera=(), geolocation=()');
   res.setHeader('content-security-policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   try {
-    if(req.headers.host!=='localhost:'+port) fail(403,'Use '+origin);
-    const url=new URL(req.url,origin);
-    if(url.origin!==origin) fail(403,'Use the local workspace address.');
+    if(req.headers.host!==siteOrigin.host) fail(403,'Use '+siteOrigin.origin);
+    const url=new URL(req.url,siteOrigin);
+    if(url.origin!==siteOrigin.origin) fail(403,'Use the configured workspace address.');
     if(url.pathname.startsWith('/api/')) return await api(req,res,url);
     const file=assets.get(url.pathname);
     if(!file||!['GET','HEAD'].includes(req.method)) fail(404,'Page not found.');

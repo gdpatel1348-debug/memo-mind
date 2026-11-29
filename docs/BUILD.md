@@ -65,3 +65,13 @@ Add an optional **Client name** when creating a meeting. This labels the client 
 Open **Agentic Review** beside the approved note for a short recap in meeting order. Longer discussions receive multiple paragraphs with time ranges when the transcript has timestamps. Qwen2.5 runs locally via llama.cpp; meeting data stays on this computer.
 
 The comparison grid appears when the saved transcript supports a comparison, such as two funds with comparable return figures or an expense ratio changing between stated values. The grid keeps the source figures and links, and leaves out standalone or unattributed values. The approved note and its review process are separate.
+
+## SQLite hosting and account access
+
+The backend runs on Node.js 24 as a long-running process. It needs a persistent, private data directory for SQLite, its WAL, and the recording key. Keep the directory on one backend instance. Run the speech setup on the backend host for transcription and install the local review runtime and model there for AI summaries. Start with an empty database for a hosted environment. Keep existing local meeting data on the current device.
+
+The default listener is loopback-only. For an HTTPS reverse proxy on that same backend host, set MEMOMIND_HTTPS_ORIGIN to the exact HTTPS address (without a trailing slash). Configure the proxy to pass that address as the Host and preserve the browser's Origin. The backend will set Secure session cookies in this mode. Keep the direct loopback listener private.
+
+A Vercel frontend can be connected to an HTTPS backend with durable storage. A Vercel Function's temporary filesystem is unsuitable for the SQLite data directory, and the app's live speech worker needs the persistent backend. The Vercel and GitHub accounts must be linked before deployment can be verified.
+
+In Settings, Change password verifies the current password and signs the account out of all sessions. Existing SQLite users can still sign in and their hashes are upgraded after verification. Hosted email verification, password recovery and MFA are outside this local authentication flow.

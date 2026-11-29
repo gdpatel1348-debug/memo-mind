@@ -1,0 +1,8 @@
+.local/
+.git/
+.env*
+*.sqlite*
+*.db*
+*.key
+*.pem
+__pycache__/
