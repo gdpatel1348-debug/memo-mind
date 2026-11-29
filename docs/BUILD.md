@@ -75,3 +75,7 @@ The default listener is loopback-only. For an HTTPS reverse proxy on that same b
 A Vercel frontend can be connected to an HTTPS backend with durable storage. A Vercel Function's temporary filesystem is unsuitable for the SQLite data directory, and the app's live speech worker needs the persistent backend. The Vercel and GitHub accounts must be linked before deployment can be verified.
 
 In Settings, Change password verifies the current password and signs the account out of all sessions. Existing SQLite users can still sign in and their hashes are upgraded after verification. Hosted email verification, password recovery and MFA are outside this local authentication flow.
+
+## Vercel frontend build
+
+The root vercel.json selects the Other framework preset and serves the public directory. On Vercel, use the repository root as the Root Directory. Sign-in and meeting features require a separately configured HTTPS backend. A preview without that backend displays the connection status and does not open a sign-in form.
