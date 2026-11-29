@@ -19,7 +19,7 @@ On a fresh Windows checkout, run `powershell -ExecutionPolicy Bypass -File scrip
 
 Run `node --test tests/local.test.mjs` for the local API workflow. Desktop and mobile browser checks covered signup, review, transcript import, and draft creation.
 
-The inherited README and PDF briefs describe the larger product. This build uses local SQLite in place of hosted Supabase. The local scope excludes email verification and recovery, firm roles, MFA, native meeting and phone connectors, automatic public search, automatic email delivery, and regulatory certification. A production rollout requires benchmarking with consented speech, independently reviewed controls, and explicit retention and deletion policies.
+The PDF briefs describe the larger product. This build uses local SQLite in place of hosted Supabase. The local scope excludes email verification and recovery, firm roles, MFA, native meeting and phone connectors, automatic public search, automatic email delivery, and regulatory certification. A production rollout requires benchmarking with consented speech, independently reviewed controls, and explicit retention and deletion policies.
 
 ## Research
 
