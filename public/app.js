@@ -501,11 +501,5 @@ app.addEventListener('click',async e=>{
 try{user=(await api('session')).user;if(user){await refresh();history.replaceState({},'','/workspace');render();}else auth(location.pathname!=='/login');}
 catch {
   app.innerHTML='<div class="auth-layout"><section class="auth-art">'+brand+'</section><main id="main" class="auth-main"><div><h1>Workspace unavailable</h1><p class="muted">This page could not connect to the MemoMind backend.</p><button type="button" class="button primary" id="retry-connection">Try again</button></div></main></div>';
-  if(!['localhost','127.0.0.1'].includes(location.hostname)){
-    const preview=document.createElement('a');
-    preview.href='/demo.html';
-    preview.className='button secondary';
-    preview.textContent='Open sample workspace';
-    app.querySelector('#retry-connection').replaceWith(preview);
-  }else app.querySelector('#retry-connection').onclick=()=>location.reload();
+  app.querySelector('#retry-connection').onclick=()=>location.reload();
 }

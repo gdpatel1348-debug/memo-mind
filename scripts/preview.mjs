@@ -19,6 +19,11 @@ const siteOrigin=configuredOrigin?new URL(configuredOrigin):new URL(origin);
 if(configuredOrigin&&(siteOrigin.protocol!=='https:'||siteOrigin.origin!==configuredOrigin)) {
   throw new Error('MEMOMIND_HTTPS_ORIGIN must be a bare HTTPS origin.');
 }
+const upstreamOrigin=process.env.MEMOMIND_UPSTREAM_ORIGIN;
+const upstream=upstreamOrigin&&new URL(upstreamOrigin);
+if(upstream&&(!configuredOrigin||upstream.protocol!=='https:'||upstream.origin!==upstreamOrigin)) {
+  throw new Error('MEMOMIND_UPSTREAM_ORIGIN requires MEMOMIND_HTTPS_ORIGIN and must be a bare HTTPS origin.');
+}
 const sessionLifetime=8*60*60;
 const python = process.env.MEMOMIND_PYTHON || join(local, process.platform === 'win32' ? 'speech/Scripts/python.exe' : 'speech/bin/python');
 const speechModel = process.env.MEMOMIND_WHISPER_MODEL || 'base';
@@ -516,7 +521,7 @@ async function api(req,res,url) {
       const cached=find('SELECT result FROM meeting_agent_reviews WHERE meeting=? AND source_digest=?',ref,digest);
       const prior=cached?readable(cached.result):null;
       if(prior?.format===3&&prior.engine==='local-model') return send(res,200,{review:prior});
-      const review=await reviewMeeting(segments,join(root,'.local','review'));
+      const review=await reviewMeeting(segments,join(local,'review'));
       txn(()=>{
         if(hash(meeting(user,ref).segments)!==digest) fail(409,'The transcript changed while the review was generating. Try again.');
         run('INSERT INTO meeting_agent_reviews VALUES (?,?,?) ON CONFLICT(meeting) DO UPDATE SET source_digest=excluded.source_digest,result=excluded.result',ref,digest,JSON.stringify(review));
@@ -584,7 +589,7 @@ createServer(async(req,res)=>{
   res.setHeader('permissions-policy','microphone=(self), camera=(), geolocation=()');
   res.setHeader('content-security-policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'");
   try {
-    if(req.headers.host!==siteOrigin.host) fail(403,'Use '+siteOrigin.origin);
+    if(req.headers.host!==siteOrigin.host&&req.headers.host!==upstream?.host) fail(403,'Use '+siteOrigin.origin);
     const url=new URL(req.url,siteOrigin);
     if(url.origin!==siteOrigin.origin) fail(403,'Use the configured workspace address.');
     if(url.pathname.startsWith('/api/')) return await api(req,res,url);

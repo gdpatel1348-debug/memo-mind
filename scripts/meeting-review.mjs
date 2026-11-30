@@ -237,7 +237,8 @@ function runSummary(exe,model,promptPath) {
 
 let active=false;
 async function summarizePhases(groups,runtime) {
-  const exe=join(runtime,'runtime','llama-completion.exe'),model=join(runtime,'model.gguf');
+  const executable=process.platform==='win32'?'llama-completion.exe':'llama-completion';
+  const exe=join(runtime,'runtime',executable),model=join(runtime,'model.gguf');
   if(!await stat(exe).catch(()=>null)||!await stat(model).catch(()=>null)||active) return [];
   active=true;
   let temp;

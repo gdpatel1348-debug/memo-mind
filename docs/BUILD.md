@@ -72,10 +72,10 @@ The backend runs on Node.js 24 as a long-running process. It needs a persistent,
 
 The default listener is loopback-only. For an HTTPS reverse proxy on that same backend host, set MEMOMIND_HTTPS_ORIGIN to the exact HTTPS address (without a trailing slash). Configure the proxy to pass that address as the Host and preserve the browser's Origin. The backend will set Secure session cookies in this mode. Keep the direct loopback listener private.
 
-A Vercel frontend can be connected to an HTTPS backend with durable storage. A Vercel Function's temporary filesystem is unsuitable for the SQLite data directory, and the app's live speech worker needs the persistent backend. The Vercel and GitHub accounts must be linked before deployment can be verified.
+A Vercel deployment can route to an HTTPS backend with durable storage. Use `MEMOMIND_DATA_DIR` for the backend's mounted private data directory. Put the review model at `review/model.gguf` under that directory and the platform's llama-completion executable in `review/runtime`. Set `MEMOMIND_HTTPS_ORIGIN` to the Vercel site address and `MEMOMIND_UPSTREAM_ORIGIN` to the backend proxy's HTTPS address. The proxy must preserve the request's Origin header. The backend still requires the Vercel site's Origin for write requests.
 
 In Settings, Change password verifies the current password and signs the account out of all sessions. Existing SQLite users can still sign in and their hashes are upgraded after verification. Hosted email verification, password recovery and MFA are outside this local authentication flow.
 
 ## Vercel frontend build
 
-The root vercel.json selects the Other framework preset and serves the public directory. On Vercel, use the repository root as the Root Directory. Sign-in and meeting features require a separately configured HTTPS backend. A preview without that backend displays the connection status and does not open a sign-in form.
+The root `vercel.ts` selects the Other framework preset. Use the repository root as the Vercel Root Directory. Set the Vercel build variable `MEMOMIND_BACKEND_ORIGIN` to the backend proxy's HTTPS address to route the whole app, including API requests, through the same Vercel domain. A build without this variable displays the connection status.
