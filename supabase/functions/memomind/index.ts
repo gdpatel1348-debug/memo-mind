@@ -37,7 +37,10 @@ async function authFailure(response: Response, operation: "signup" | "login" | "
     const header = response.headers.get("retry-after") ?? "";
     const seconds = /^\d{1,5}$/.test(header) ? Number(header) : undefined;
     if (code === "over_email_send_rate_limit") {
-      throw new RequestError(429, "Check your inbox and spam for the confirmation email. Email sending is temporarily limited.", code, seconds);
+      const message = operation === "resend"
+        ? "A new confirmation email wasn’t sent because the email limit was reached. If you already received a link, you can still use it."
+        : "Signup couldn’t request a confirmation email because the email limit was reached. If you already have a confirmed account, sign in.";
+      throw new RequestError(429, message, code, seconds);
     }
     throw new RequestError(429, "Too many requests. Wait a few minutes before trying again.", "auth_rate_limit", seconds);
   }

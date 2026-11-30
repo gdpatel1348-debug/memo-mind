@@ -47,10 +47,9 @@ dialog.addEventListener('close',()=>{activeCapture?.stop();activeCapture=null;})
 function authLayout(content){
   app.innerHTML='<div class="auth-layout"><section class="auth-art">'+brand+'<div><p class="eyebrow">THE ADVISER’S RECORD</p><h1>Good advice<br>starts with<br><em>listening.</em></h1><p>Keep the conversation, the evidence and the next step together.</p></div><span class="auth-foot">'+icon('lock')+(hosted?' Private workspace':' Private local workspace')+'</span></section><main id="main" class="auth-main">'+content+'</main></div>';
 }
-function confirmEmail(email,issue=''){
-  authLayout('<form><p class="eyebrow">MEMOMIND WORKSPACE</p><h2 tabindex="-1">Confirm your email</h2><p class="muted">Open the confirmation email for <strong>'+escape(email)+'</strong>, then sign in. Check your spam folder if it isn’t in your inbox.</p><p class="error" role="alert"></p><p class="muted" role="status" hidden></p><button type="button" class="button primary full" id="return-sign-in">Go to sign in</button><p class="switch"><button type="submit" class="text-button">Resend confirmation email</button></p></form>');
+function confirmEmail(email){
+  authLayout('<form><p class="eyebrow">MEMOMIND WORKSPACE</p><h2 tabindex="-1">Confirm your email</h2><p class="muted">If you received a confirmation email for <strong>'+escape(email)+'</strong>, open its link and then sign in. You can also check spam or request another email below.</p><p class="error" role="alert"></p><p class="muted" role="status" hidden></p><button type="button" class="button primary full" id="return-sign-in">Go to sign in</button><p class="switch"><button type="submit" class="text-button">Resend confirmation email</button></p></form>');
   const form=app.querySelector('form');
-  error(form,issue);
   form.querySelector('h2').focus();
   form.querySelector('#return-sign-in').onclick=()=>auth(false,email);
   useForm(form,async()=>{
@@ -76,8 +75,8 @@ function auth(signup=false,email=''){
     let result;
     try{result=await api(signup?'signup':'login',fields);}
     catch(failure){
-      if(hosted&&(failure.code==='email_not_confirmed'||failure.code==='over_email_send_rate_limit')){
-        confirmEmail(fields.email,failure.code==='email_not_confirmed'?'':failure.message);
+      if(hosted&&failure.code==='email_not_confirmed'){
+        confirmEmail(fields.email);
         return;
       }
       throw failure;
