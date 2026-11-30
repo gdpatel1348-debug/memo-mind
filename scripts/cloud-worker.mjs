@@ -162,5 +162,17 @@ async function startSpeech() {
   await Promise.all([runSpeech("batch", key, detailed), runSpeech("live", key, detailed)]);
 }
 
+async function superviseSpeech() {
+  while (!exit.signal.aborted) {
+    try {
+      await startSpeech();
+      return;
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : "Speech startup failed.");
+      await delay(30000, undefined, { signal: exit.signal }).catch(() => {});
+    }
+  }
+}
+
 console.log("MemoMind Agentic Review worker started.");
-await Promise.all([runReviews(), startSpeech().catch((error) => console.error(error.message))]);
+await Promise.all([runReviews(), superviseSpeech()]);

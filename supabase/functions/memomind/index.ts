@@ -199,7 +199,10 @@ async function workspace(owner: string) {
   const uploads = await sql`select id, args->>'title' as title, status, result->>'error' as error
     from memomind.speech_jobs where owner = ${owner} and kind = 'meeting'
     and status in ('queued','running','failed') and expires > now() order by created desc limit 15`;
-  return { clients, meetings, actions, events, uploads };
+  const [enrollment] = await sql`select status, result->>'error' as error from memomind.speech_jobs
+    where owner = ${owner} and kind = 'enroll' and status <> 'uploading' and expires > now()
+    order by created desc limit 1`;
+  return { clients, meetings, actions, events, uploads, voiceEnrollment: enrollment ?? null };
 }
 
 interface Segment {
@@ -481,7 +484,7 @@ function languagesFor(key: unknown) {
 async function workerHealth() {
   const [row] = await sql`select speech_seen_at > now() - interval '45 seconds' as ready, detailed_speech as detailed
     from memomind.worker_heartbeat where singleton`;
-  return { ready: row?.ready === true, detailed: row?.ready === true && row?.detailed === true };
+  return { ready: row?.ready === true, detailed: row?.detailed === true };
 }
 
 async function captureConsent(req: Request, owner: string) {
@@ -510,8 +513,6 @@ async function prepareSpeechUpload(req: Request, owner: string) {
     }
     return { size: clip.size as number, type: clip.type.split(";")[0].toLowerCase() };
   });
-  const { ready, detailed } = await workerHealth();
-  if (!ready) throw new RequestError(503, "The speech worker is offline. Try again when it is connected.");
   const id = crypto.randomUUID();
   const paths = kind === "meeting" ? [owner + "/" + id] : clips.map((_, index) => owner + "/" + id + "/" + index);
   const args: Record<string, unknown> = { clips };
@@ -525,7 +526,9 @@ async function prepareSpeechUpload(req: Request, owner: string) {
     if (!["In person", "Online", "Phone", "Import", "Manual"].includes(channel)) {
       throw new RequestError(422, "Choose a meeting channel.");
     }
-    if (body.quality === "detail" && !detailed) throw new RequestError(422, "The detailed model is unavailable.");
+    if (body.quality === "detail" && !(await workerHealth()).detailed) {
+      throw new RequestError(422, "The detailed model is unavailable.");
+    }
     Object.assign(args, {
       receipt, client, channel, title: text(body.title, 160), clientName: text(body.clientName, 100, false),
       languages: languagesFor(body.languages), model: body.quality === "detail" ? "small" : "base",
@@ -534,9 +537,12 @@ async function prepareSpeechUpload(req: Request, owner: string) {
   }
   await sql.begin(async (tx) => {
     await tx`select id from memomind.advisers where id = ${owner} for update`;
-    const [count] = await tx`select count(*)::int as total from memomind.speech_jobs
-      where owner = ${owner} and kind in ('enroll','meeting') and created > now() - interval '30 minutes'
-      and status in ('uploading','queued','running')`;
+    const [count] = await tx`select count(*)::int as total, count(*) filter (where kind = 'enroll')::int as enrollments
+      from memomind.speech_jobs where owner = ${owner} and kind in ('enroll','meeting') and expires > now()
+      and (status in ('queued','running') or (status = 'uploading' and created > now() - interval '15 minutes'))`;
+    if (kind === "enroll" && count.enrollments > 0) {
+      throw new RequestError(409, "Voice samples are already uploading or waiting to be processed.");
+    }
     if (count.total >= 3) throw new RequestError(429, "Finish the uploads already in progress before starting another.");
     await tx`insert into memomind.speech_jobs (id, owner, kind, status, args, paths)
       values (${id}, ${owner}, ${kind}, 'uploading', ${JSON.stringify(args)}::text::jsonb, ${paths})`;
@@ -547,7 +553,7 @@ async function prepareSpeechUpload(req: Request, owner: string) {
 
 async function submitSpeechUpload(owner: string, id: string) {
   await sql.begin(async (tx) => {
-    const [job] = await tx`select status, paths, args from memomind.speech_jobs
+    const [job] = await tx`select kind, status, paths, args from memomind.speech_jobs
       where owner = ${owner} and id = ${id} and expires > now() for update`;
     if (!job) throw new RequestError(404, "This audio upload has expired.");
     if (job.status !== "uploading") return;
@@ -557,7 +563,9 @@ async function submitSpeechUpload(owner: string, id: string) {
       objects.some((object) => object.name === path && Number(object.size) === job.args.clips[index].size))) {
       throw new RequestError(422, "One or more audio uploads did not finish.");
     }
-    await tx`update memomind.speech_jobs set status = 'queued' where id = ${id}`;
+    await tx`update memomind.speech_jobs set status = 'queued',
+      expires = case when ${job.kind} = 'meeting' then now() + interval '24 hours' else expires end
+      where id = ${id}`;
   });
   return reply(202, { id });
 }

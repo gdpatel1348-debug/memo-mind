@@ -150,7 +150,57 @@ function meetingsView(){return pageHead('Meetings','Open a recording or a transc
   '<section class="panel"><header class="section-head"><label class="search">'+icon('search')+'<input id="filter" placeholder="Search meeting titles or households" aria-label="Search meetings"></label></header><div id="records">'+rows(workspace.meetings)+'</div></section>';}
 function households(){return pageHead('Households','Find the conversations attached to each client.')+'<section class="panel"><header class="section-head"><h2>'+workspace.clients.length+' households</h2><button class="button secondary" data-client>'+icon('plus')+' Add household</button></header><div class="households">'+workspace.clients.map(c=>'<details><summary><span class="avatar">'+escape(c.name.split(' ').map(p=>p[0]).slice(0,2).join(''))+'</span><span><strong>'+escape(c.name)+'</strong><span class="row-sub">'+escape(c.email||'Email not saved')+'</span></span></summary>'+rows(workspace.meetings.filter(m=>m.client===c.id))+'</details>').join('')+'</div></section>';}
 function followups(){return pageHead('Follow-ups','Review drafts linked to a confirmed adviser commitment.')+'<section class="panel"><header class="section-head"><h2>Draft queue</h2><button class="button secondary" data-resource>Add YouTube resource</button></header>'+(workspace.actions.length?'<div class="action-list">'+workspace.actions.map(a=>'<article><span class="action-icon">'+icon('Follow-ups')+'</span><div><strong>'+escape(a.subject)+'</strong><p>'+escape(a.clientName+' · '+a.title)+'</p></div>'+badge(a.status,a.status==='draft'?'sand':'green')+'<button class="button secondary" data-meeting="'+a.meeting+'">Open</button></article>').join('')+'</div>':'<div class="empty">Approve a meeting containing an adviser commitment to send or share something.</div>')+'</section>';}
-function settings(){return pageHead('Settings','Manage your local account and adviser voice profile.')+'<div class="setting-grid"><section class="panel pad"><p class="eyebrow">SPEAKER RECOGNITION</p><h2>Adviser voice profile</h2><p class="muted">Record four short prompts. MemoMind uses an encrypted voice profile to suggest speaker labels for your review.</p><p>'+badge(user.enrolled?'Voice enrolled':health.voice?'Ready to enroll':hosted?'Speech worker offline':'Setting up speaker model',user.enrolled?'green':'sand')+'</p><button class="button primary" data-enroll '+(!health.voice?'disabled':'')+'>'+(user.enrolled?'Record new samples':'Set up voice profile')+'</button> '+(user.enrolled?'<button class="button secondary" data-delete-voice>Delete profile</button>':'')+'</section><section class="panel pad"><p class="eyebrow">ACCOUNT</p><h2>'+escape(user.name)+'</h2><p class="muted">'+escape(user.email)+'</p><p>'+badge(health.speech==='ready'?(hosted?'English transcription ready':'Local English transcription ready'):'Speech setup in progress',health.speech==='ready'?'green':'sand')+'</p><div class="button-row"><button class="button secondary" data-password>Change password</button><button class="button secondary" data-logout>Sign out</button></div></section></div><section class="panel"><header class="section-head"><h2>Activity log</h2></header><ul class="activity">'+workspace.events.map(x=>'<li>'+escape(x.event)+(x.reason?' · '+escape(x.reason):'')+'<time>'+date(x.created)+'</time></li>').join('')+'</ul></section>';}
+function voiceEnrollmentPending(enrollment){
+  return enrollment?.status==='queued'||enrollment?.status==='running';
+}
+function voiceEnrollmentStatus(enrollment){
+  if(enrollment?.status==='queued') return 'Voice samples uploaded. Waiting for the speech worker.';
+  if(enrollment?.status==='running') return 'Creating your voice profile…';
+  if(enrollment?.status==='failed') return enrollment.error||'Could not create a voice profile. Record new samples and try again.';
+  return '';
+}
+function watchVoiceEnrollment(){
+  const status=app.querySelector('#voice-enrollment-status');
+  if(!status||!voiceEnrollmentPending(workspace.voiceEnrollment)) return;
+  setTimeout(async()=>{
+    if(!status.isConnected) return;
+    try{
+      const next=await api('workspace');
+      if(!status.isConnected) return;
+      if(!voiceEnrollmentPending(next.voiceEnrollment)){
+        const session=await api('session');
+        if(!status.isConnected||!session.user) return;
+        user=session.user;workspace=next;render();
+        if(next.voiceEnrollment?.status==='complete') notify('Voice profile saved.');
+        return;
+      }
+      workspace=next;
+      const message=voiceEnrollmentStatus(next.voiceEnrollment);
+      if(status.textContent!==message) status.textContent=message;
+    }catch{
+      if(!status.isConnected) return;
+    }
+    watchVoiceEnrollment();
+  },4000);
+}
+function settings(){
+  const enrollment=workspace.voiceEnrollment;
+  const pending=voiceEnrollmentPending(enrollment);
+  const voiceLabel=user.enrolled?'Voice enrolled':hosted||health.voice?'Ready to enroll':'Setting up speaker model';
+  const speechLabel=health.speech==='ready'
+    ? (hosted?'English transcription ready':'Local English transcription ready')
+    : (hosted?'Speech worker offline':'Speech setup in progress');
+  return pageHead('Settings','Manage your account and adviser voice profile.')+
+    '<div class="setting-grid"><section class="panel pad"><p class="eyebrow">SPEAKER RECOGNITION</p><h2>Adviser voice profile</h2><p class="muted">Record four short prompts. MemoMind uses an encrypted voice profile to suggest speaker labels for your review.</p><p>'+
+    badge(voiceLabel,user.enrolled?'green':'sand')+'</p>'+
+    (hosted&&health.speech!=='ready'&&!pending?'<p class="muted small">You can record or upload samples now. Enrollment starts when the speech worker reconnects.</p>':'')+
+    '<p id="voice-enrollment-status" role="status" class="muted small">'+escape(voiceEnrollmentStatus(enrollment))+'</p>'+
+    '<button class="button primary" data-enroll '+(pending||(!hosted&&!health.voice)?'disabled':'')+'>'+(user.enrolled?'Record new samples':'Set up voice profile')+'</button> '+
+    (user.enrolled?'<button class="button secondary" data-delete-voice>Delete profile</button>':'')+
+    '</section><section class="panel pad"><p class="eyebrow">ACCOUNT</p><h2>'+escape(user.name)+'</h2><p class="muted">'+escape(user.email)+'</p><p>'+
+    badge(speechLabel,health.speech==='ready'?'green':'sand')+
+    '</p><div class="button-row"><button class="button secondary" data-password>Change password</button><button class="button secondary" data-logout>Sign out</button></div></section></div><section class="panel"><header class="section-head"><h2>Activity log</h2></header><ul class="activity">'+workspace.events.map(x=>'<li>'+escape(x.event)+(x.reason?' · '+escape(x.reason):'')+'<time>'+date(x.created)+'</time></li>').join('')+'</ul></section>';
+}
 function speakerLabel(role,meeting){
   if(role==='client') return meeting.clientName||'Client';
   return role==='adviser'?'Adviser':'Unconfirmed';
@@ -198,6 +248,7 @@ function render(){
     app.querySelector('#records').innerHTML=rows(workspace.meetings.filter(m=>(m.title+' '+m.clientName).toLowerCase().includes(term)));
   });
   watchRecordingUploads();
+  watchVoiceEnrollment();
   const audio=app.querySelector('#source'), skip=app.querySelector('#skip-pauses');
   if(audio&&skip){
     const spans=selected.speechSpans;
@@ -338,12 +389,9 @@ function capture(clientId=''){
   makeDialog('New meeting','<form><label>Meeting title<input name="title" required maxlength="160" placeholder="Annual planning review"></label><label>Client name<input name="clientName" maxlength="100" placeholder="Client name for this meeting"></label><div class="form-grid"><label>Household<select name="client">'+workspace.clients.map(c=>'<option value="'+c.id+'" '+(c.id===clientId?'selected':'')+'>'+escape(c.name)+'</option>').join('')+'</select></label><label>Channel<select name="channel"><option>In person</option><option>Online</option><option>Phone</option><option>Import</option><option>Manual</option></select></label></div><label>Capture method<select id="mode"><option value="mic">Microphone</option><option value="upload">Audio upload</option><option value="text">Transcript or notes</option></select></label><label class="check"><input name="consent" type="checkbox" value="true" required> I confirmed permission to capture and process this conversation.</label><div id="capture-input"></div><p class="error" role="alert"></p><button type="submit" class="button primary">Save for review</button></form>');
   const f=dialog.querySelector('form'),input=f.querySelector('#capture-input'),mode=f.querySelector('#mode');
   if(hosted&&health.speech!=='ready'){
-    mode.querySelector('[value="mic"]').disabled=true;
-    mode.querySelector('[value="upload"]').disabled=true;
-    mode.value='text';
     const hint=document.createElement('p');
     hint.className='muted small';
-    hint.textContent='The speech worker is offline. You can still paste or import a transcript.';
+    hint.textContent='Live captions are offline. Record or upload now, and transcription will start when the speech worker reconnects.';
     mode.closest('label').after(hint);
   }
   let clip,receipt,receiptClient,playbackUrl,liveComplete;
@@ -415,7 +463,10 @@ function capture(clientId=''){
           shared=await navigator.mediaDevices.getDisplayMedia({video:true,audio:true});
           if(!shared.getAudioTracks().length) throw new Error('Choose the call tab and turn on Share tab audio.');
         }
-        if(dialog.open&&input.contains(start)) await getConsent();
+        if(dialog.open&&input.contains(start)){
+          await getConsent();
+          if(hosted) health=await api('health').catch(()=>health);
+        }
       }catch(e){
         shared?.getTracks().forEach(track=>track.stop());
         error(f,e);resting();state.textContent='Microphone off';card.dataset.state='idle';return;
@@ -488,7 +539,7 @@ function capture(clientId=''){
           dialog.close();selected=null;screen='Meetings';
           workspace.uploads=[...(workspace.uploads||[]),{title:metadata.title,status:'queued'}];
           render();
-          notify('Recording uploaded. You can keep working while MemoMind transcribes it.');
+           notify('Recording uploaded and queued for transcription.');
           return;
         }else{
           data.set('audio',file);notify('Processing audio locally. Keep this tab open.');
@@ -530,9 +581,10 @@ function enroll(){
     try{
       if(hosted){
         button.textContent='Uploading voice samples…';
-        const {id}=await uploadSpeech('enroll',[...samples.values()],{consent:data.get('consent')==='true'});
-        button.textContent='Creating voice profile…';
-        await waitForSpeech(id);
+         await uploadSpeech('enroll',[...samples.values()],{consent:data.get('consent')==='true'});
+         workspace.voiceEnrollment={status:'queued'};
+         dialog.close();render();notify('Voice samples uploaded and queued for enrollment.');
+         return;
       }else{
         for(const clip of samples.values()) data.append('sample',clip);
         await api('voice',data);
@@ -557,14 +609,24 @@ function draft(a){
 app.addEventListener('click',async e=>{
   const b=e.target.closest('button');if(!b)return;
   try{
-    if(b.dataset.screen){screen=b.dataset.screen;selected=null;editingReview=null;if(screen==='Settings')health=await api('health');render();}
+    if(b.dataset.screen){
+      screen=b.dataset.screen;selected=null;editingReview=null;
+      if(screen==='Settings'){
+        await refresh();
+        if(hosted){const session=await api('session');if(session.user) user=session.user;}
+      }
+      render();
+    }
     if(b.dataset.meeting){editingReview=null;selected=await api('meetings/'+b.dataset.meeting);screen='Meetings';render();window.scrollTo(0,0);}
     if(b.hasAttribute('data-edit-review')){
       editingReview=selected.id;
       render();
       app.querySelector('#review textarea[name="note"]').focus({preventScroll:true});
     }
-    if(b.hasAttribute('data-new')) capture();
+    if(b.hasAttribute('data-new')){
+      if(hosted) health=await api('health').catch(()=>health);
+      capture();
+    }
     if(b.hasAttribute('data-client')) householdDialog();
     if(b.hasAttribute('data-resource')) resource();
     if(b.hasAttribute('data-enroll')) enroll();
