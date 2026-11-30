@@ -196,7 +196,10 @@ async function workspace(owner: string) {
     where a.owner = ${owner} order by a.created desc limit 300`;
   const events = await sql`select event, ref, reason, created from memomind.audit
     where owner = ${owner} order by id desc limit 50`;
-  return { clients, meetings, actions, events };
+  const uploads = await sql`select id, args->>'title' as title, status, result->>'error' as error
+    from memomind.speech_jobs where owner = ${owner} and kind = 'meeting'
+    and status in ('queued','running','failed') and expires > now() order by created desc limit 15`;
+  return { clients, meetings, actions, events, uploads };
 }
 
 interface Segment {

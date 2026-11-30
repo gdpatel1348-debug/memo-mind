@@ -34,7 +34,7 @@ async function waitForSpeech(id){
   }
   throw new Error('Audio is still processing. Check Meetings or Settings shortly.');
 }
-async function uploadSpeech(kind,files,fields,onProcessing){
+async function uploadSpeech(kind,files,fields){
   const {id,uploads}=await api('audio-uploads',{...fields,kind,
     clips:files.map(file=>({size:file.size,type:file.type}))});
   for(const [index,file] of files.entries()){
@@ -43,8 +43,7 @@ async function uploadSpeech(kind,files,fields,onProcessing){
     if(!response.ok) throw new Error('The private audio upload failed. Try uploading again.');
   }
   await api('audio-uploads/'+id,{});
-  onProcessing();
-  return await waitForSpeech(id);
+  return {id};
 }
 function error(form,value){form.querySelector('.error').textContent=value.message||String(value);}
 function useForm(form,handler) {
@@ -121,7 +120,34 @@ function desk(){
   return '<div class="welcome"><div><p class="eyebrow">'+escape(sameDay.toUpperCase())+'</p><h1>Good to see you, <em>'+escape(user.name.split(' ')[0])+'.</em></h1><p class="muted">Review conversations and keep the next step in view.</p></div></div><div class="desk-grid"><article class="feature"><div><p class="eyebrow">UP NEXT</p><h2>'+escape(focus?.title||'You’re up to date')+'</h2><p>'+escape(focus?focus.clientName+' · '+focus.channel:'Capture your next client conversation.')+'</p><button class="button paper" '+(focus?'data-meeting="'+focus.id+'"':'data-new')+'>'+(focus?'Review meeting':'New meeting')+'</button></div><span class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></article><div class="metrics"><div><span>Ready to review</span><strong>'+pending.length+'</strong></div><div><span>Client households</span><strong>'+workspace.clients.length+'</strong></div><div><span>Follow-up drafts</span><strong>'+workspace.actions.filter(a=>a.status==='draft').length+'</strong></div></div></div><section class="panel"><header class="section-head"><h2>Recent meetings</h2><button class="text-button" data-screen="Meetings">All meetings</button></header>'+rows(workspace.meetings.slice(0,5))+'</section>';
 }
 function pageHead(title,copy=''){return '<div class="page-head"><h1>'+title+'</h1>'+(copy?'<p class="muted">'+copy+'</p>':'')+'</div>';}
-function meetingsView(){return pageHead('Meetings','Open a recording or a transcript to review its evidence.')+'<section class="panel"><header class="section-head"><label class="search">'+icon('search')+'<input id="filter" placeholder="Search meeting titles or households" aria-label="Search meetings"></label></header><div id="records">'+rows(workspace.meetings)+'</div></section>';}
+function recordingStatus(){
+  const uploads=workspace.uploads||[];
+  return uploads.length?'<section class="panel pad"><h2>Recording uploads</h2>'+uploads.map(job=>
+    '<p><strong>'+escape(job.title)+'</strong> · '+escape(job.status==='failed'?
+      job.error||'Processing failed. Upload the recording again.':job.status==='queued'?'Waiting for speech worker':'Transcribing recording')+'</p>').join('')+'</section>':'';
+}
+function watchRecordingUploads(){
+  const status=app.querySelector('#recording-status');
+  if(!status||!workspace.uploads?.some(job=>job.status!=='failed')) return;
+  setTimeout(async()=>{
+    if(!status.isConnected) return;
+    try{
+      const next=await api('workspace');
+      if(!status.isConnected) return;
+      workspace=next;
+      const markup=recordingStatus();
+      if(status.innerHTML!==markup) status.innerHTML=markup;
+      const filter=app.querySelector('#filter');
+      if(filter) filter.dispatchEvent(new Event('input'));
+    }catch{
+      if(!status.isConnected) return;
+    }
+    watchRecordingUploads();
+  },4000);
+}
+function meetingsView(){return pageHead('Meetings','Open a recording or a transcript to review its evidence.')+
+  '<div id="recording-status" role="status">'+recordingStatus()+'</div>'+
+  '<section class="panel"><header class="section-head"><label class="search">'+icon('search')+'<input id="filter" placeholder="Search meeting titles or households" aria-label="Search meetings"></label></header><div id="records">'+rows(workspace.meetings)+'</div></section>';}
 function households(){return pageHead('Households','Find the conversations attached to each client.')+'<section class="panel"><header class="section-head"><h2>'+workspace.clients.length+' households</h2><button class="button secondary" data-client>'+icon('plus')+' Add household</button></header><div class="households">'+workspace.clients.map(c=>'<details><summary><span class="avatar">'+escape(c.name.split(' ').map(p=>p[0]).slice(0,2).join(''))+'</span><span><strong>'+escape(c.name)+'</strong><span class="row-sub">'+escape(c.email||'Email not saved')+'</span></span></summary>'+rows(workspace.meetings.filter(m=>m.client===c.id))+'</details>').join('')+'</div></section>';}
 function followups(){return pageHead('Follow-ups','Review drafts linked to a confirmed adviser commitment.')+'<section class="panel"><header class="section-head"><h2>Draft queue</h2><button class="button secondary" data-resource>Add YouTube resource</button></header>'+(workspace.actions.length?'<div class="action-list">'+workspace.actions.map(a=>'<article><span class="action-icon">'+icon('Follow-ups')+'</span><div><strong>'+escape(a.subject)+'</strong><p>'+escape(a.clientName+' · '+a.title)+'</p></div>'+badge(a.status,a.status==='draft'?'sand':'green')+'<button class="button secondary" data-meeting="'+a.meeting+'">Open</button></article>').join('')+'</div>':'<div class="empty">Approve a meeting containing an adviser commitment to send or share something.</div>')+'</section>';}
 function settings(){return pageHead('Settings','Manage your local account and adviser voice profile.')+'<div class="setting-grid"><section class="panel pad"><p class="eyebrow">SPEAKER RECOGNITION</p><h2>Adviser voice profile</h2><p class="muted">Record four short prompts. MemoMind uses an encrypted voice profile to suggest speaker labels for your review.</p><p>'+badge(user.enrolled?'Voice enrolled':health.voice?'Ready to enroll':hosted?'Speech worker offline':'Setting up speaker model',user.enrolled?'green':'sand')+'</p><button class="button primary" data-enroll '+(!health.voice?'disabled':'')+'>'+(user.enrolled?'Record new samples':'Set up voice profile')+'</button> '+(user.enrolled?'<button class="button secondary" data-delete-voice>Delete profile</button>':'')+'</section><section class="panel pad"><p class="eyebrow">ACCOUNT</p><h2>'+escape(user.name)+'</h2><p class="muted">'+escape(user.email)+'</p><p>'+badge(health.speech==='ready'?(hosted?'English transcription ready':'Local English transcription ready'):'Speech setup in progress',health.speech==='ready'?'green':'sand')+'</p><div class="button-row"><button class="button secondary" data-password>Change password</button><button class="button secondary" data-logout>Sign out</button></div></section></div><section class="panel"><header class="section-head"><h2>Activity log</h2></header><ul class="activity">'+workspace.events.map(x=>'<li>'+escape(x.event)+(x.reason?' · '+escape(x.reason):'')+'<time>'+date(x.created)+'</time></li>').join('')+'</ul></section>';}
@@ -171,6 +197,7 @@ function render(){
     const term=e.target.value.trim().toLowerCase();
     app.querySelector('#records').innerHTML=rows(workspace.meetings.filter(m=>(m.title+' '+m.clientName).toLowerCase().includes(term)));
   });
+  watchRecordingUploads();
   const audio=app.querySelector('#source'), skip=app.querySelector('#skip-pauses');
   if(audio&&skip){
     const spans=selected.speechSpans;
@@ -455,8 +482,13 @@ function capture(clientId=''){
       const original=button.textContent;button.textContent=hosted?'Uploading recording…':'Transcribing on this device…';
       try{
         if(hosted){
-          result=await uploadSpeech('meeting',[file],{...Object.fromEntries(data),consent:true},
-            ()=>{button.textContent='Transcribing recording…';});
+          const metadata={...Object.fromEntries(data),consent:true};
+          await uploadSpeech('meeting',[file],metadata);
+          dialog.close();selected=null;screen='Meetings';
+          workspace.uploads=[...(workspace.uploads||[]),{title:metadata.title,status:'queued'}];
+          render();
+          notify('Recording uploaded. You can keep working while MemoMind transcribes it.');
+          return;
         }else{
           data.set('audio',file);notify('Processing audio locally. Keep this tab open.');
           if(mode.value==='mic'&&liveComplete){const samples=await liveComplete;if(samples)data.set('liveSamples',String(samples));}
@@ -497,8 +529,9 @@ function enroll(){
     try{
       if(hosted){
         button.textContent='Uploading voice samples…';
-        await uploadSpeech('enroll',[...samples.values()],{consent:data.get('consent')==='true'},
-          ()=>{button.textContent='Creating voice profile…';});
+        const {id}=await uploadSpeech('enroll',[...samples.values()],{consent:data.get('consent')==='true'});
+        button.textContent='Creating voice profile…';
+        await waitForSpeech(id);
       }else{
         for(const clip of samples.values()) data.append('sample',clip);
         await api('voice',data);

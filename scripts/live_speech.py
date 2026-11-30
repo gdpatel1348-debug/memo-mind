@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from speech_model import LocalWhisper, language_for
+from speech_model import LocalWhisper, english_task, language_for
 from speaker_match import AdviserProfile, embed, extractor
 from faster_whisper.vad import VadOptions, get_speech_timestamps
 import numpy as np
@@ -41,10 +41,11 @@ def transcribe(request):
         return [], []
     # Keep natural short pauses and use one batched speech pass per update.
     start, end = regions[0]["start"], regions[-1]["end"]
-    language = language_for(model, scaled[start:end], request["languages"])
-    segments, _ = model.transcribe(scaled[start:end], task="translate", language=language,
-        beam_size=2, temperature=0.0, condition_on_previous_text=False,
-        no_speech_threshold=.65, log_prob_threshold=-1, max_new_tokens=180)
+    hints = request["languages"]
+    language = language_for(model, scaled[start:end], hints)
+    segments, _ = model.transcribe(scaled[start:end], task=english_task(language, hints), language=language,
+        beam_size=1, temperature=0.0, condition_on_previous_text=False,
+        no_speech_threshold=.55, log_prob_threshold=-1, max_new_tokens=120)
     try:
         profile = AdviserProfile(request["profile"]) if request.get("profile") else None
     except (KeyError, TypeError, ValueError):
@@ -54,7 +55,7 @@ def transcribe(request):
         text = segment.text.strip()
         a = start + round(segment.start*RATE)
         b = min(end, start + round(segment.end*RATE))
-        if text and b > a:
+        if text and b > a and segment.compression_ratio <= 2.4:
             rows.append({"text": text, "start": round(a*1000/RATE), "end": round(b*1000/RATE),
                          "role": label_speaker(data[a:b], profile)})
     if not rows and end-start > RATE*.6:

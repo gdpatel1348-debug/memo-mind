@@ -20,12 +20,16 @@ class LocalWhisper(WhisperModel):
 def language_for(model, audio, hints):
     if len(hints) == 1:
         return hints[0]
-    if hints:
-        best, probability, distribution = model.detect_language(audio=audio)
-        if best in hints or probability >= .82:
-            return best
+    best, probability, distribution = model.detect_language(audio=audio)
+    if hints and best not in hints and probability < .82:
         candidate = max(((code, score) for code, score in distribution if code in hints),
                         key=lambda pair: pair[1], default=None)
-        if candidate and candidate[1] >= .13:
+        if candidate and candidate[1] >= .13 and candidate[0] != "en":
             return candidate[0]
-    return None
+    return best
+
+
+def english_task(language, hints):
+    # For mixed-language settings, keep translation enabled even if a window
+    # starts in English. Explicit English uses verbatim transcription.
+    return "transcribe" if language == "en" and hints == ["en"] else "translate"

@@ -31,7 +31,8 @@ export async function openCaptions(stream, {receipt,languages,onCaption,onDelay}
     const first=offset;
     offset+=count;
     parts=[];count=0;quiet=0;speech=false;
-    if(++pending>8) {failed=true;onDelay();return;}
+    if(pending>=3) {failed=true;onDelay();return;}
+    pending++;
     tail=tail.then(async()=>{
       if(failed||closed) return;
       const params=new URLSearchParams({receipt,languages,start:String(first)});
@@ -44,7 +45,7 @@ export async function openCaptions(stream, {receipt,languages,onCaption,onDelay}
         const deadline=Date.now()+28000;
         while(response.pending||!response.segments){
           if(closed||Date.now()>=deadline) throw new Error('Live captions timed out.');
-          await new Promise(resolve=>setTimeout(resolve,700));
+          await new Promise(resolve=>setTimeout(resolve,400));
           const state=await fetch('/api/v1/speech-jobs/'+response.id,{signal:controller.signal});
           if(!state.ok) throw new Error('Live captions paused.');
           response=await state.json();
@@ -61,7 +62,7 @@ export async function openCaptions(stream, {receipt,languages,onCaption,onDelay}
     for(const value of data) power+=(value/32768)**2;
     if(Math.sqrt(power/data.length)>.006){speech=true;quiet=0;}else quiet+=data.length;
     parts.push(data);count+=data.length;
-    if(count>=7*16000||(speech&&count>=2.6*16000&&quiet>=.6*16000)) send();
+    if(count>=7*16000||(speech&&count>=2.2*16000&&quiet>=.4*16000)) send();
   };
   return {
     resume(){node.port.postMessage('resume');},

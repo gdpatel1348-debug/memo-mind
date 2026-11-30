@@ -143,7 +143,7 @@ async function runSpeech(lane, key, detailed) {
         await request("speech-complete/" + job.id, { lease: job.lease, ...payload });
         continue;
       }
-      if (active) wait = 700;
+      if (active) wait = 350;
     } catch (error) {
       console.error(error instanceof Error ? error.message : "Speech worker request failed.");
       wait = 15000;
