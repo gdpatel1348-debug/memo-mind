@@ -31,7 +31,7 @@ export async function openCaptions(stream, {receipt,languages,onCaption,onDelay}
     const first=offset;
     offset+=count;
     parts=[];count=0;quiet=0;speech=false;
-    if(pending>=3) {failed=true;onDelay();return;}
+    if(pending>=8) {failed=true;onDelay();return;}
     pending++;
     tail=tail.then(async()=>{
       if(failed||closed) return;
@@ -62,7 +62,8 @@ export async function openCaptions(stream, {receipt,languages,onCaption,onDelay}
     for(const value of data) power+=(value/32768)**2;
     if(Math.sqrt(power/data.length)>.006){speech=true;quiet=0;}else quiet+=data.length;
     parts.push(data);count+=data.length;
-    if(count>=7*16000||(speech&&count>=2.2*16000&&quiet>=.4*16000)) send();
+    const replyCaughtUp=pending<2;
+    if(count>=7*16000||(replyCaughtUp&&speech&&count>=2.2*16000&&quiet>=.4*16000)) send();
   };
   return {
     resume(){node.port.postMessage('resume');},
