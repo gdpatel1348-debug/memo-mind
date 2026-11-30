@@ -76,11 +76,11 @@ def suggest_groups(clip, windows, engine, profile):
     for window in windows:
         if len(window.speakers) == 1 and window.end-window.start >= .85:
             pieces = fragments.setdefault(window.speakers[0], [])
-            if len(pieces) < 24:
-                pieces.append(clip[round(window.start*RATE):round(window.end*RATE)][:RATE*5])
+            pieces.append(clip[round(window.start*RATE):round(window.end*RATE)][:RATE*5])
     matches = {}
     scores = {}
     for speaker, pieces in fragments.items():
+        pieces = sorted(pieces, key=len, reverse=True)[:12]
         pooled = np.concatenate(pieces)
         if len(pooled) < RATE*1.8:
             continue
@@ -101,7 +101,9 @@ def suggest_groups(clip, windows, engine, profile):
     if len(fragments)==2 and len(scores)==2:
         other = next(speaker for speaker in scores if speaker!=adviser)
         center, samples = scores[other]
-        if center <= .43 and samples <= .44 and scores[adviser][0]-center >= .20:
+        # A verified adviser anchor and a clear margin identify the other
+        # cluster in a two-person meeting, even when recording channels differ.
+        if center < profile.minimum-.09 and samples < profile.minimum-.06 and scores[adviser][0]-center >= .20:
             labels[other] = "client"
     return labels
 

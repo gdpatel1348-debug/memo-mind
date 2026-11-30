@@ -529,6 +529,7 @@ async function prepareSpeechUpload(req: Request, owner: string) {
     Object.assign(args, {
       receipt, client, channel, title: text(body.title, 160), clientName: text(body.clientName, 100, false),
       languages: languagesFor(body.languages), model: body.quality === "detail" ? "small" : "base",
+      clientOnly: body.clientOnly === true,
     });
   }
   await sql.begin(async (tx) => {
@@ -629,6 +630,7 @@ async function queueSpeechRetry(req: Request, owner: string, meeting: string, ki
   if (body.quality === "detail" && !health.detailed) throw new RequestError(422, "The detailed model is unavailable.");
   const id = crypto.randomUUID();
   const args = { meeting, revision: row.revision, languages: languagesFor(body.languages),
+    clientOnly: kind === "reprocess" && body.clientOnly === true,
     model: body.quality === "detail" ? "small" : "base" };
   await sql.begin(async (tx) => {
     await tx`select id from memomind.advisers where id = ${owner} for update`;
@@ -719,6 +721,12 @@ async function finishSpeechJob(req: Request, id: string) {
         ...turn, start: (turn.start ?? 0) + offset, end: (turn.end ?? 0) + offset,
       })) };
     } else {
+      if (args.clientOnly && (kind === "meeting" || kind === "reprocess")) {
+        if (!Array.isArray(result.segments)) throw new RequestError(422, "Invalid transcript result.");
+        result.segments = result.segments.map((turn) => ({
+          ...turn, role: turn.text?.trim() ? "client" : "unconfirmed",
+        }));
+      }
       if (kind === "meeting") {
         const segments = transcript(result.segments, true);
         if (typeof result.digest !== "string" || !/^[a-f0-9]{64}$/.test(result.digest)) {

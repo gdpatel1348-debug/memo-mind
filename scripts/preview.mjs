@@ -398,6 +398,7 @@ async function api(req,res,url) {
         if(![409,422,503].includes(e.code)) throw e;
         segments=[];
       }
+      if(d.clientOnly==='true') segments=segments.map(turn=>({...turn,role:turn.text?'client':'unconfirmed'}));
     }else{
       segments=segmentList(d.segments);digest=hash(JSON.stringify(segments));
     }
@@ -476,8 +477,9 @@ async function api(req,res,url) {
       if(data.revision!==row.revision) fail(409,'This meeting changed. Reload before processing.');
       const raw=open(row.raw_audio,ref);
       const {segments,spans}=await processAudio(user,raw.subarray(raw.indexOf(10)+1),languagesFor(data.languages),await chooseModel(data.quality));
+      const updated=data.clientOnly===true?segments.map(turn=>({...turn,role:turn.text?'client':'unconfirmed'})):segments;
       txn(()=>{
-        if(!run("UPDATE meetings SET segments=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND status='review'",JSON.stringify(segments),ref,user,row.revision).changes) fail(409,'This meeting changed. Reload before processing.');
+        if(!run("UPDATE meetings SET segments=?,revision=revision+1 WHERE id=? AND owner=? AND revision=? AND status='review'",JSON.stringify(updated),ref,user,row.revision).changes) fail(409,'This meeting changed. Reload before processing.');
         saveSpans(ref,spans);
         audit(user,'Recording transcribed again',ref);
       });

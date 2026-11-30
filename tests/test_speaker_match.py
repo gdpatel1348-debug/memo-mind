@@ -2,10 +2,13 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from speech_windows import speech_windows
-from speaker_match import AdviserProfile, roles_for_segments, unit
+from speaker_match import AdviserProfile, roles_for_segments, suggest_groups, unit
 
 
 class SpeakerSuggestionsTest(unittest.TestCase):
@@ -30,6 +33,18 @@ class SpeakerSuggestionsTest(unittest.TestCase):
         ]})
         self.assertTrue(profile.matches(unit([.85, .1, .1])))
         self.assertFalse(profile.matches(unit([.15, .8, .2])))
+
+    def test_clear_client_cluster_requires_a_matched_adviser(self):
+        profile = AdviserProfile({"model": "campplus-en", "vectors": [
+            [1, .12, 0], [1, -.1, 0], [1, 0, .1], [1, 0, -.1]
+        ]})
+        clip = np.zeros(6 * 16000)
+        windows = speech_windows(6, [(0, 3, 0), (3, 6, 1)], merge_short=False)
+        client = unit([.5, .86, 0])
+        with patch("speaker_match.embed", side_effect=[unit([1, 0, 0]), client]):
+            self.assertEqual(suggest_groups(clip, windows, object(), profile), {0: "adviser", 1: "client"})
+        with patch("speaker_match.embed", return_value=client):
+            self.assertEqual(suggest_groups(clip, windows, object(), profile), {})
 
 
 if __name__ == "__main__":
