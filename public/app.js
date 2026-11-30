@@ -104,7 +104,7 @@ function pageHead(title,copy=''){return '<div class="page-head"><h1>'+title+'</h
 function meetingsView(){return pageHead('Meetings','Open a recording or a transcript to review its evidence.')+'<section class="panel"><header class="section-head"><label class="search">'+icon('search')+'<input id="filter" placeholder="Search meeting titles or households" aria-label="Search meetings"></label></header><div id="records">'+rows(workspace.meetings)+'</div></section>';}
 function households(){return pageHead('Households','Find the conversations attached to each client.')+'<section class="panel"><header class="section-head"><h2>'+workspace.clients.length+' households</h2><button class="button secondary" data-client>'+icon('plus')+' Add household</button></header><div class="households">'+workspace.clients.map(c=>'<details><summary><span class="avatar">'+escape(c.name.split(' ').map(p=>p[0]).slice(0,2).join(''))+'</span><span><strong>'+escape(c.name)+'</strong><span class="row-sub">'+escape(c.email||'Email not saved')+'</span></span></summary>'+rows(workspace.meetings.filter(m=>m.client===c.id))+'</details>').join('')+'</div></section>';}
 function followups(){return pageHead('Follow-ups','Review drafts linked to a confirmed adviser commitment.')+'<section class="panel"><header class="section-head"><h2>Draft queue</h2><button class="button secondary" data-resource>Add YouTube resource</button></header>'+(workspace.actions.length?'<div class="action-list">'+workspace.actions.map(a=>'<article><span class="action-icon">'+icon('Follow-ups')+'</span><div><strong>'+escape(a.subject)+'</strong><p>'+escape(a.clientName+' · '+a.title)+'</p></div>'+badge(a.status,a.status==='draft'?'sand':'green')+'<button class="button secondary" data-meeting="'+a.meeting+'">Open</button></article>').join('')+'</div>':'<div class="empty">Approve a meeting containing an adviser commitment to send or share something.</div>')+'</section>';}
-function settings(){return pageHead('Settings','Manage your local account and adviser voice profile.')+'<div class="setting-grid"><section class="panel pad"><p class="eyebrow">SPEAKER RECOGNITION</p><h2>Adviser voice profile</h2><p class="muted">Record four short prompts. MemoMind uses an encrypted voice profile to suggest speaker labels for your review.</p><p>'+badge(user.enrolled?'Voice enrolled':health.voice?'Ready to enroll':'Setting up speaker model',user.enrolled?'green':'sand')+'</p><button class="button primary" data-enroll '+(!health.voice?'disabled':'')+'>'+(user.enrolled?'Record new samples':'Set up voice profile')+'</button> '+(user.enrolled?'<button class="button secondary" data-delete-voice>Delete profile</button>':'')+'</section><section class="panel pad"><p class="eyebrow">ACCOUNT</p><h2>'+escape(user.name)+'</h2><p class="muted">'+escape(user.email)+'</p><p>'+badge(health.speech==='ready'?'Local English transcription ready':'Speech setup in progress',health.speech==='ready'?'green':'sand')+'</p><div class="button-row"><button class="button secondary" data-password>Change password</button><button class="button secondary" data-logout>Sign out</button></div></section></div><section class="panel"><header class="section-head"><h2>Activity log</h2></header><ul class="activity">'+workspace.events.map(x=>'<li>'+escape(x.event)+(x.reason?' · '+escape(x.reason):'')+'<time>'+date(x.created)+'</time></li>').join('')+'</ul></section>';}
+function settings(){return pageHead('Settings','Manage your local account and adviser voice profile.')+'<div class="setting-grid"><section class="panel pad"><p class="eyebrow">SPEAKER RECOGNITION</p><h2>Adviser voice profile</h2><p class="muted">Record four short prompts. MemoMind uses an encrypted voice profile to suggest speaker labels for your review.</p><p>'+badge(user.enrolled?'Voice enrolled':health.voice?'Ready to enroll':hosted?'Available in the local app':'Setting up speaker model',user.enrolled?'green':'sand')+'</p><button class="button primary" data-enroll '+(!health.voice?'disabled':'')+'>'+(user.enrolled?'Record new samples':'Set up voice profile')+'</button> '+(user.enrolled?'<button class="button secondary" data-delete-voice>Delete profile</button>':'')+'</section><section class="panel pad"><p class="eyebrow">ACCOUNT</p><h2>'+escape(user.name)+'</h2><p class="muted">'+escape(user.email)+'</p><p>'+badge(health.speech==='ready'?'Local English transcription ready':'Speech setup in progress',health.speech==='ready'?'green':'sand')+'</p><div class="button-row"><button class="button secondary" data-password>Change password</button><button class="button secondary" data-logout>Sign out</button></div></section></div><section class="panel"><header class="section-head"><h2>Activity log</h2></header><ul class="activity">'+workspace.events.map(x=>'<li>'+escape(x.event)+(x.reason?' · '+escape(x.reason):'')+'<time>'+date(x.created)+'</time></li>').join('')+'</ul></section>';}
 function speakerLabel(role,meeting){
   if(role==='client') return meeting.clientName||'Client';
   return role==='adviser'?'Adviser':'Unconfirmed';
@@ -222,7 +222,7 @@ function speechSettings(){
 }
 function recorder(onClip,onStatus,onError,until,{input=true,onMeter,onElapsed,onDevice,makeCaptions}={}){
   let stream,rec,parts=[],timer,ticker,stopMeter,live,closed=false,begun=0,last=0,paused=0,bytes=0;
-  const limit=16*1024*1024;
+  const limit=20*1024*1024;
   function elapsed(){return paused+(begun?performance.now()-begun:0);}
   function stop(){
     clearTimeout(timer);clearInterval(ticker);stopMeter?.();stopMeter=null;
@@ -248,7 +248,7 @@ function recorder(onClip,onStatus,onError,until,{input=true,onMeter,onElapsed,on
       rec.ondataavailable=event=>{
         if(!event.data.size) return;
         bytes+=event.data.size;
-        if(bytes>limit){closed=true;stop();onError(new Error('Recording exceeds 12 MiB. Try a shorter recording.'));return;}
+        if(bytes>limit){closed=true;stop();onError(new Error('Recording exceeds 20 MiB. Try a shorter recording.'));return;}
         parts.push(event.data);
       };
       rec.onstop=()=>{
@@ -281,7 +281,7 @@ function capture(clientId=''){
     mode.value='text';
     const hint=document.createElement('p');
     hint.className='muted small';
-    hint.textContent='Online audio processing is being set up. You can paste or import a transcript.';
+    hint.textContent='This online workspace accepts transcript files. Use the local app to upload or record audio.';
     mode.closest('label').after(hint);
   }
   let clip,receipt,receiptClient,playbackUrl,liveComplete;
@@ -298,7 +298,7 @@ function capture(clientId=''){
     activeCapture?.stop();activeCapture=null;clip=null;
     if(playbackUrl){URL.revokeObjectURL(playbackUrl);playbackUrl=null;}
     if(mode.value==='text'){input.innerHTML='<label>Paste English transcript or notes<textarea name="transcript" rows="5" placeholder="Client: I want to revisit my retirement plan."></textarea></label><label>Or import a transcript file<input id="caption" type="file" accept=".vtt,.srt,.txt"></label>';return;}
-    if(mode.value==='upload'){input.innerHTML='<label>Audio file<input id="upload" type="file" accept="audio/*,.m4a,.webm" required></label>'+speechSettings()+'<p class="muted small">Up to 21 minutes and 16 MiB. Processing stays on this device.</p>';return;}
+    if(mode.value==='upload'){input.innerHTML='<label>Audio file<input id="upload" type="file" accept="audio/*,.m4a,.webm" required></label>'+speechSettings()+'<p class="muted small">Up to 21 minutes and 20 MiB. Processing stays on this device.</p>';return;}
     input.innerHTML=speechSettings()+'<div class="mic-choice"><label>Microphone input<select id="mic-device"><option value="">System default microphone</option></select></label><button class="button secondary" type="button" id="test-mic">Check input</button></div><div class="record-card" data-state="idle"><div class="record-bar"><div class="live-status"><span class="record-dot" aria-hidden="true"></span><strong id="mic-state" role="status">Microphone off</strong></div><div class="waveform" aria-hidden="true">'+Array.from({length:24},()=>'<span></span>').join('')+'</div><time id="elapsed">00:00</time></div><p class="mic-hint" id="mic-hint">Place the microphone between both speakers, then check that it responds to each voice.</p><div class="record-controls"><button class="button primary" type="button" id="start">Start recording</button><button class="button secondary" type="button" id="pause" disabled>Pause</button><button class="button secondary" type="button" id="finish" disabled>Stop</button></div></div><section class="live-caption-box" hidden><p class="eyebrow">LIVE TRANSCRIPT · ENGLISH</p><p class="caption-status" role="status"></p><div class="caption-text"></div></section><div id="clip-preview" hidden></div>';
     const start=input.querySelector('#start'),pause=input.querySelector('#pause'),finish=input.querySelector('#finish'),state=input.querySelector('#mic-state'),card=input.querySelector('.record-card'),hint=input.querySelector('#mic-hint'),time=input.querySelector('#elapsed'),device=input.querySelector('#mic-device'),test=input.querySelector('#test-mic'),preview=input.querySelector('#clip-preview');
     const roomGain=document.createElement('label');roomGain.className='check room-gain';
@@ -412,9 +412,16 @@ function capture(clientId=''){
 }
 const prompts=['I am recording this voice sample to identify my speech during meetings.','We can compare the two timelines at our next review.','The client may need three lakh rupees within two years.','I will share the meeting notes after I review them.'];
 function enroll(){
-  makeDialog('Set up your adviser voice','<form><p class="muted">Give four separate samples in a quiet room. The recordings are processed locally and discarded after the encrypted profile is created.</p><label class="check"><input type="checkbox" name="consent" value="true" required> Use my voice for speaker suggestions.</label><div id="prompts">'+prompts.map((p,i)=>'<article class="prompt"><span>'+escape(p)+'</span><button type="button" class="button secondary" data-sample="'+i+'">Record</button></article>').join('')+'</div><p class="error" role="alert"></p><button type="submit" class="button primary">Save voice profile</button></form>');
+  makeDialog('Set up your adviser voice','<form><p class="muted">Record or upload four separate samples of up to 20 seconds and 20 MiB each. The recordings are processed locally and discarded after the encrypted profile is created.</p><label class="check"><input type="checkbox" name="consent" value="true" required> Use my voice for speaker suggestions.</label><div id="prompts">'+prompts.map((p,i)=>'<article class="prompt"><span>'+escape(p)+'</span><button type="button" class="button secondary" data-sample="'+i+'">Record</button><label>Or choose a sample<input type="file" data-sample-file="'+i+'" accept="audio/*,.m4a,.webm"></label></article>').join('')+'</div><p class="error" role="alert"></p><button type="submit" class="button primary">Save voice profile</button></form>');
   const form=dialog.querySelector('form'),samples=new Map();
   let recording=false;
+  form.querySelectorAll('[data-sample-file]').forEach(input=>input.onchange=()=>{
+    const index=Number(input.dataset.sampleFile),file=input.files[0];
+    if(!file) return;
+    if(file.size>20*1024*1024){input.value='';error(form,'Choose a voice sample up to 20 MiB.');return;}
+    samples.set(index,file);
+    error(form,'');
+  });
   form.querySelectorAll('[data-sample]').forEach(button=>button.onclick=()=>{
     const index=Number(button.dataset.sample);
     if(recording&&button.classList.contains('recording')){activeCapture?.finish();return;}
@@ -427,7 +434,7 @@ function enroll(){
       e=>{reset();error(form,e);},15000);
     activeCapture.start();
   });
-  useForm(form,async data=>{if(recording||samples.size!==4) throw new Error('Finish all four recordings.');for(const clip of samples.values()) data.append('sample',clip);
+  useForm(form,async data=>{if(recording||samples.size!==4) throw new Error('Record or choose all four samples.');for(const clip of samples.values()) data.append('sample',clip);
     await api('voice',data);user={...user,enrolled:true};dialog.close();await refresh();render();notify('Voice profile saved.');});
 }
 function resource(){

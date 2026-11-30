@@ -103,13 +103,13 @@ async function json(req,limit) {
   if(!value||Array.isArray(value)||typeof value!=='object') fail(400,'Invalid request.');
   return value;
 }
-async function form(req) {
+async function form(req, limit=21*1024*1024) {
   if(!req.headers['content-type']?.startsWith('multipart/form-data;')) fail(415,'Choose an audio file.');
-  try{return await new Response(await body(req,17*1024*1024),{headers:{'content-type':req.headers['content-type']}}).formData();}
+  try{return await new Response(await body(req,limit),{headers:{'content-type':req.headers['content-type']}}).formData();}
   catch(e){if(e.code) throw e;fail(400,'Could not read the upload.');}
 }
 function validateClip(file) {
-  if(!(file instanceof Blob)||file.size<500||file.size>16*1024*1024||!/^(audio\/(webm|wav|x-wav|mpeg|mp4|x-m4a|ogg|aac|flac)|video\/webm)(;|$)/.test(file.type)) fail(422,'Use a supported audio recording under 16 MiB.');
+  if(!(file instanceof Blob)||file.size<500||file.size>20*1024*1024||!/^(audio\/(webm|wav|x-wav|mpeg|mp4|x-m4a|ogg|aac|flac)|video\/webm)(;|$)/.test(file.type)) fail(422,'Use a supported audio recording up to 20 MiB.');
   return file;
 }
 function segmentList(rows,fromEngine=false,allowDraft=false) {
@@ -334,10 +334,10 @@ async function api(req,res,url) {
     return send(res,201,{id:ref});
   }
   if(p==='/api/v1/voice'&&m==='POST'){
-    const data=await form(req),files=data.getAll('sample');
+    const data=await form(req,81*1024*1024),files=data.getAll('sample');
     if(data.get('consent')!=='true'||files.length!==4) fail(422,'Confirm voice processing and provide four separate voice samples.');
     const clips=[];
-    for(const file of files){if(file.size>2*1024*1024) fail(422,'Keep each voice sample under 2 MiB.');clips.push(Buffer.from(await validateClip(file).arrayBuffer()));}
+    for(const file of files){clips.push(Buffer.from(await validateClip(file).arrayBuffer()));}
     if(new Set(clips.map(hash)).size!==4) fail(422,'Record each prompt as a separate sample.');
     const result=await speech('enroll',clips);
     txn(()=>{run('UPDATE users SET voice=? WHERE id=?',seal(Buffer.from(JSON.stringify(result)),user),user);audit(user,'Voice profile enrolled');});
