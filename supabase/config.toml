@@ -1,0 +1,11 @@
+project_id = "memomind"
+
+[auth]
+site_url = "https://memo-mind-psi.vercel.app"
+additional_redirect_urls = ["https://memo-mind-psi.vercel.app/login"]
+
+[auth.email]
+enable_confirmations = true
+
+[functions.memomind]
+verify_jwt = false

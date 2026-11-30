@@ -85,3 +85,11 @@ The root `vercel.ts` selects the Other framework preset. Use the repository root
 Build the `Dockerfile` on a Linux x64 container host. The image includes the Python speech runtime, both Whisper models, speaker models, and the same Qwen review model used locally. Use one replica and mount a durable directory writable by UID 1000 at `/var/lib/memomind`. The service listens on the host-provided `PORT`, defaulting to 3000. Use a TCP health check or send requests to `/api/v1/health` with the configured upstream Host header.
 
 Set `MEMOMIND_HTTPS_ORIGIN` and `MEMOMIND_UPSTREAM_ORIGIN` on the container and `MEMOMIND_BACKEND_ORIGIN` on Vercel as described above. In HTTPS mode, new accounts begin with an empty workspace. The backend build check starts a fresh container, verifies signup and session persistence, and processes the included synthetic audio fixture.
+
+## Supabase workspace
+
+The hosted workspace uses the migrations in `supabase/migrations` and the `memomind` Edge Function. Vercel's same-origin API rewrite targets that function unless a separate standalone backend is configured. Set `MEMOMIND_WEB_ORIGIN` to the exact Vercel site origin in Supabase Edge Function secrets. Set the same site and login redirect in Supabase Authentication. The hosted Auth service validates the access token from the secure session cookie before allowing access to meeting records.
+
+The hosted workspace supports transcript import and review, approved records, two-step deletion, evidence exports, follow-ups, and queued Agentic Review. Microphone recording, audio upload, and voice enrollment still run through the standalone backend. New Supabase accounts start with an empty workspace. Existing SQLite accounts, recordings, and voice profiles stay on the original installation.
+
+To run the Agentic Review worker on the machine with the review model, set `MEMOMIND_SUPABASE_URL` and a randomly generated 64-character hexadecimal `MEMOMIND_WORKER_TOKEN` in an ignored local environment file. Set its SHA-256 hexadecimal digest as the `MEMOMIND_WORKER_TOKEN_HASH` Edge Function secret. Start it with `node --env-file=.local/memomind-cloud-worker.env scripts/cloud-worker.mjs`. It connects outbound over HTTPS and recovers queued jobs when the worker starts again.

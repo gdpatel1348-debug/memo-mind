@@ -3,7 +3,7 @@ import { openCaptions } from './live-captions.js';
 import { formatTime, listMicrophones, meetingInput, monitorMicrophone } from './microphone.js';
 import { parseCaptions } from './transcript-import.js';
 const app=document.querySelector('#app'),dialog=document.querySelector('#dialog'),toast=document.querySelector('#toast');
-let user,workspace,health={},screen='Desk',selected,activeCapture,editingReview;
+let user,workspace,health={},hosted=false,screen='Desk',selected,activeCapture,editingReview;
 const escape=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const date=value=>new Intl.DateTimeFormat('en-IN',{day:'numeric',month:'short',year:'numeric'}).format(new Date(value));
 const clock=ms=>ms==null?'—':Math.floor(ms/60000)+':'+String(Math.floor(ms/1000)%60).padStart(2,'0');
@@ -42,7 +42,11 @@ function auth(signup=false){
   history.replaceState({},'',signup?'/signup':'/login');
   app.innerHTML='<div class="auth-layout"><section class="auth-art">'+brand+'<div><p class="eyebrow">THE ADVISER’S RECORD</p><h1>Good advice<br>starts with<br><em>listening.</em></h1><p>Keep the conversation, the evidence and the next step together.</p></div><span class="auth-foot">'+icon('lock')+' Private local workspace</span></section><main id="main" class="auth-main"><form><p class="eyebrow">MEMOMIND WORKSPACE</p><h2>'+(signup?'Create your account':'Welcome back')+'</h2><p class="muted">'+(signup?'Start with a synthetic meeting you can review.':'Sign in to continue to your adviser desk.')+'</p>'+(signup?'<label>Full name<input name="name" autocomplete="name" required maxlength="100"></label>':'')+'<label>Email address<input type="email" name="email" autocomplete="username" placeholder="you@example.com" required></label><label>Password<input name="password" type="password" autocomplete="'+(signup?'new-password':'current-password')+'" required minlength="12" maxlength="128" placeholder="At least 12 characters"></label><p class="error" role="alert"></p><button class="button primary full" type="submit">'+(signup?'Create account':'Sign in')+'</button><p class="switch">'+(signup?'Already have an account?':'First time here?')+' <a href="'+(signup?'/login':'/signup')+'" id="auth-switch">'+(signup?'Sign in':'Create an account')+'</a></p></form></main></div>';
   app.querySelector('#auth-switch').onclick=e=>{e.preventDefault();auth(!signup);};
-  useForm(app.querySelector('form'),async form=>{user=(await api(signup?'signup':'login',Object.fromEntries(form))).user;await refresh();history.replaceState({},'','/workspace');screen=signup?'Settings':'Desk';render();if(signup) notify('Account created. You can set up voice recognition or open your desk.');});
+  if(hosted){
+    app.querySelector('.auth-foot').innerHTML=icon('lock')+' Private workspace';
+    if(signup) app.querySelector('form .muted').textContent='Create a private workspace for your meetings.';
+  }
+  useForm(app.querySelector('form'),async form=>{user=(await api(signup?'signup':'login',Object.fromEntries(form))).user;await refresh();history.replaceState({},'','/workspace');screen=signup?'Settings':'Desk';render();if(signup) notify('Account created. Your workspace is ready.');});
 }
 async function refresh(){workspace=await api('workspace');health=await api('health');}
 function nav(name){return '<button class="nav '+(screen===name?'active':'')+'" data-screen="'+name+'" '+(screen===name?'aria-current="page"':'')+'>'+icon(name)+name+'</button>';}
@@ -229,6 +233,15 @@ function capture(clientId=''){
   if(!workspace.clients.length) return householdDialog(true);
   makeDialog('New meeting','<form><label>Meeting title<input name="title" required maxlength="160" placeholder="Annual planning review"></label><label>Client name<input name="clientName" maxlength="100" placeholder="Client name for this meeting"></label><div class="form-grid"><label>Household<select name="client">'+workspace.clients.map(c=>'<option value="'+c.id+'" '+(c.id===clientId?'selected':'')+'>'+escape(c.name)+'</option>').join('')+'</select></label><label>Channel<select name="channel"><option>In person</option><option>Online</option><option>Phone</option><option>Import</option><option>Manual</option></select></label></div><label>Capture method<select id="mode"><option value="mic">Microphone</option><option value="upload">Audio upload</option><option value="text">Transcript or notes</option></select></label><label class="check"><input name="consent" type="checkbox" value="true" required> I confirmed permission to capture and process this conversation.</label><div id="capture-input"></div><p class="error" role="alert"></p><button type="submit" class="button primary">Save for review</button></form>');
   const f=dialog.querySelector('form'),input=f.querySelector('#capture-input'),mode=f.querySelector('#mode');
+  if(hosted&&health.speech!=='ready'){
+    mode.querySelector('[value="mic"]').disabled=true;
+    mode.querySelector('[value="upload"]').disabled=true;
+    mode.value='text';
+    const hint=document.createElement('p');
+    hint.className='muted small';
+    hint.textContent='Online audio processing is being set up. You can paste or import a transcript.';
+    mode.closest('label').after(hint);
+  }
   let clip,receipt,receiptClient,playbackUrl,liveComplete;
   const warnDiscard=()=>{
     const state=f.querySelector('.record-card')?.dataset.state;
@@ -429,7 +442,17 @@ app.addEventListener('click',async e=>{
       const record=selected, caption=b.textContent;
       b.disabled=true;b.textContent='Reviewing transcript…';
       try{
-        const review=(await api('meetings/'+record.id+'/agentic-review',{revision:record.revision})).review;
+        let result=await api('meetings/'+record.id+'/agentic-review',{revision:record.revision});
+        if(result.pending) b.textContent='Waiting for AI worker…';
+        for(let attempt=0;result.pending&&attempt<20&&selected?.id===record.id;attempt++){
+          await new Promise(resolve=>setTimeout(resolve,3000));
+          result=await api('jobs/'+result.job);
+        }
+        if(result.pending){
+          if(selected?.id===record.id) notify('Review queued. Open this meeting again after the worker finishes.');
+          return;
+        }
+        const review=result.review;
         if(selected?.id===record.id&&selected.revision===record.revision){
           selected.agentReview=review;
           selected.agentReviewStale=false;
@@ -498,7 +521,7 @@ app.addEventListener('click',async e=>{
     if(b.dataset.draft)draft(selected.actions.find(a=>a.id===b.dataset.draft));
   }catch(e){notify(e.message);}
 });
-try{user=(await api('session')).user;if(user){await refresh();history.replaceState({},'','/workspace');render();}else auth(location.pathname!=='/login');}
+try{const session=await api('session');hosted=session.hosted===true;user=session.user;if(user){await refresh();history.replaceState({},'','/workspace');render();}else auth(location.pathname!=='/login');}
 catch {
   app.innerHTML='<div class="auth-layout"><section class="auth-art">'+brand+'</section><main id="main" class="auth-main"><div><h1>Workspace unavailable</h1><p class="muted">This page could not connect to the MemoMind backend.</p><button type="button" class="button primary" id="retry-connection">Try again</button></div></main></div>';
   app.querySelector('#retry-connection').onclick=()=>location.reload();
