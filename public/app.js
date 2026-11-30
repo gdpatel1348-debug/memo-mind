@@ -17,7 +17,13 @@ async function api(path,data,method=data?'POST':'GET'){
   const body=data instanceof FormData?data:data?JSON.stringify(data):undefined;
   const response=await fetch('/api/v1/'+path,{method,body,headers:body&&typeof body==='string'?{'content-type':'application/json'}:{}});
   const value=await response.json();
-  if(!response.ok) throw new Error(value.error||'Could not complete the request.');
+  if(!response.ok){
+    const failure=new Error(value.error||'Could not complete the request.');
+    failure.code=value.code;
+    const retry=Number(response.headers.get('retry-after'));
+    if(Number.isSafeInteger(retry)&&retry>0) failure.message+=' Try again in about '+Math.ceil(retry/60)+' minute'+(retry>60?'s':'')+'.';
+    throw failure;
+  }
   return value;
 }
 function error(form,value){form.querySelector('.error').textContent=value.message||String(value);}
@@ -38,15 +44,52 @@ function makeDialog(title,content) {
   return dialog;
 }
 dialog.addEventListener('close',()=>{activeCapture?.stop();activeCapture=null;});
-function auth(signup=false){
+function authLayout(content){
+  app.innerHTML='<div class="auth-layout"><section class="auth-art">'+brand+'<div><p class="eyebrow">THE ADVISER’S RECORD</p><h1>Good advice<br>starts with<br><em>listening.</em></h1><p>Keep the conversation, the evidence and the next step together.</p></div><span class="auth-foot">'+icon('lock')+(hosted?' Private workspace':' Private local workspace')+'</span></section><main id="main" class="auth-main">'+content+'</main></div>';
+}
+function confirmEmail(email,issue=''){
+  authLayout('<form><p class="eyebrow">MEMOMIND WORKSPACE</p><h2 tabindex="-1">Confirm your email</h2><p class="muted">Open the confirmation email for <strong>'+escape(email)+'</strong>, then sign in. Check your spam folder if it isn’t in your inbox.</p><p class="error" role="alert"></p><p class="muted" role="status" hidden></p><button type="button" class="button primary full" id="return-sign-in">Go to sign in</button><p class="switch"><button type="submit" class="text-button">Resend confirmation email</button></p></form>');
+  const form=app.querySelector('form');
+  error(form,issue);
+  form.querySelector('h2').focus();
+  form.querySelector('#return-sign-in').onclick=()=>auth(false,email);
+  useForm(form,async()=>{
+    const status=form.querySelector('[role="status"]');
+    status.hidden=true;
+    await api('auth/resend-confirmation',{email});
+    status.textContent='If this address is awaiting confirmation, a new email has been requested.';
+    status.hidden=false;
+  });
+}
+function auth(signup=false,email=''){
   history.replaceState({},'',signup?'/signup':'/login');
-  app.innerHTML='<div class="auth-layout"><section class="auth-art">'+brand+'<div><p class="eyebrow">THE ADVISER’S RECORD</p><h1>Good advice<br>starts with<br><em>listening.</em></h1><p>Keep the conversation, the evidence and the next step together.</p></div><span class="auth-foot">'+icon('lock')+' Private local workspace</span></section><main id="main" class="auth-main"><form><p class="eyebrow">MEMOMIND WORKSPACE</p><h2>'+(signup?'Create your account':'Welcome back')+'</h2><p class="muted">'+(signup?'Start with a synthetic meeting you can review.':'Sign in to continue to your adviser desk.')+'</p>'+(signup?'<label>Full name<input name="name" autocomplete="name" required maxlength="100"></label>':'')+'<label>Email address<input type="email" name="email" autocomplete="username" placeholder="you@example.com" required></label><label>Password<input name="password" type="password" autocomplete="'+(signup?'new-password':'current-password')+'" required minlength="12" maxlength="128" placeholder="At least 12 characters"></label><p class="error" role="alert"></p><button class="button primary full" type="submit">'+(signup?'Create account':'Sign in')+'</button><p class="switch">'+(signup?'Already have an account?':'First time here?')+' <a href="'+(signup?'/login':'/signup')+'" id="auth-switch">'+(signup?'Sign in':'Create an account')+'</a></p></form></main></div>';
-  app.querySelector('#auth-switch').onclick=e=>{e.preventDefault();auth(!signup);};
-  if(hosted){
-    app.querySelector('.auth-foot').innerHTML=icon('lock')+' Private workspace';
-    if(signup) app.querySelector('form .muted').textContent='Create a private workspace for your meetings.';
-  }
-  useForm(app.querySelector('form'),async form=>{user=(await api(signup?'signup':'login',Object.fromEntries(form))).user;await refresh();history.replaceState({},'','/workspace');screen=signup?'Settings':'Desk';render();if(signup) notify('Account created. Your workspace is ready.');});
+  const intro=signup?(hosted?'Create a private workspace for your meetings.':'Start with a synthetic meeting you can review.'):'Sign in to continue to your adviser desk.';
+  authLayout('<form><p class="eyebrow">MEMOMIND WORKSPACE</p><h2>'+(signup?'Create your account':'Welcome back')+'</h2><p class="muted">'+intro+'</p>'+(signup?'<label>Full name<input name="name" autocomplete="name" required maxlength="100"></label>':'')+'<label>Email address<input type="email" name="email" autocomplete="username" placeholder="you@example.com" required></label><label>Password<input name="password" type="password" autocomplete="'+(signup?'new-password':'current-password')+'" required minlength="12" maxlength="128" placeholder="At least 12 characters"></label><p class="error" role="alert"></p><button class="button primary full" type="submit">'+(signup?'Create account':'Sign in')+'</button><p class="switch">'+(signup?'Already have an account?':'First time here?')+' <a href="'+(signup?'/login':'/signup')+'" id="auth-switch">'+(signup?'Sign in':'Create an account')+'</a></p>'+(hosted?'<p class="switch"><button type="button" class="text-button" id="confirmation-help">Resend confirmation email</button></p>':'')+'</form>');
+  const form=app.querySelector('form');
+  const address=form.elements.email;
+  address.value=email;
+  form.querySelector('#auth-switch').onclick=e=>{e.preventDefault();auth(!signup,address.value);};
+  const help=form.querySelector('#confirmation-help');
+  if(help) help.onclick=()=>{if(address.reportValidity()) confirmEmail(address.value);};
+  useForm(form,async data=>{
+    const fields=Object.fromEntries(data);
+    let result;
+    try{result=await api(signup?'signup':'login',fields);}
+    catch(failure){
+      if(hosted&&(failure.code==='email_not_confirmed'||failure.code==='over_email_send_rate_limit')){
+        confirmEmail(fields.email,failure.code==='email_not_confirmed'?'':failure.message);
+        return;
+      }
+      throw failure;
+    }
+    if(result.confirmationRequired){confirmEmail(fields.email);return;}
+    user=result.user;
+    await refresh();
+    history.replaceState({},'','/workspace');
+    screen=signup?'Settings':'Desk';
+    render();
+    if(signup) notify('Account created. Your workspace is ready.');
+  });
 }
 async function refresh(){workspace=await api('workspace');health=await api('health');}
 function nav(name){return '<button class="nav '+(screen===name?'active':'')+'" data-screen="'+name+'" '+(screen===name?'aria-current="page"':'')+'>'+icon(name)+name+'</button>';}

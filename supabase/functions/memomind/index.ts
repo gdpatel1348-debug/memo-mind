@@ -13,9 +13,41 @@ const headers = {
 };
 
 class RequestError extends Error {
-  constructor(readonly status: number, message: string) {
+  constructor(readonly status: number, message: string, readonly code?: string, readonly retryAfter?: number) {
     super(message);
   }
+}
+
+function emailAddress(value: unknown) {
+  const email = text(value, 254).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new RequestError(422, "Enter a valid email.");
+  return email;
+}
+
+async function authFailure(response: Response, operation: "signup" | "login" | "resend") {
+  const details = await response.json().catch(() => ({}));
+  const code = details?.error_code;
+  if (code === "email_not_confirmed") {
+    throw new RequestError(403, "Confirm your email before signing in.", "email_not_confirmed");
+  }
+  if (code === "email_address_not_authorized") {
+    throw new RequestError(422, "Confirmation email is currently available to MemoMind’s Supabase team addresses. Use the email you use for Supabase.");
+  }
+  if (response.status === 429) {
+    const header = response.headers.get("retry-after") ?? "";
+    const seconds = /^\d{1,5}$/.test(header) ? Number(header) : undefined;
+    if (code === "over_email_send_rate_limit") {
+      throw new RequestError(429, "Check your inbox and spam for the confirmation email. Email sending is temporarily limited.", code, seconds);
+    }
+    throw new RequestError(429, "Too many requests. Wait a few minutes before trying again.", "auth_rate_limit", seconds);
+  }
+  if (response.status >= 500) throw new RequestError(503, "The sign-in service is temporarily unavailable.");
+  const messages = {
+    signup: "Could not create an account. Check your email and password or sign in.",
+    login: "Email or password is incorrect.",
+    resend: "Could not resend the confirmation email. Check your email address and try again.",
+  };
+  throw new RequestError(operation === "login" ? 401 : 422, messages[operation]);
 }
 
 function reply(status: number, data: unknown, extra: Record<string, string> = {}) {
@@ -121,29 +153,29 @@ async function authenticatedUser(req: Request) {
 
 async function signupOrLogin(req: Request, signup: boolean) {
   const body = await input(req);
-  const email = text(body.email, 254).toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new RequestError(422, "Enter a valid email.");
   const authBody = {
-    email,
+    email: emailAddress(body.email),
     password: password(body.password),
     ...(signup ? { data: { name: text(body.name, 100) } } : {}),
   };
   const response = await authRequest(signup ? "signup?redirect_to=" + encodeURIComponent(website + "/login")
     : "token?grant_type=password", { method: "POST", body: JSON.stringify(authBody) });
-  if (response.status === 429) throw new RequestError(429, "Wait a minute before trying again.");
-  if (!response.ok) {
-    if (response.status >= 500) throw new RequestError(503, "The sign-in service is temporarily unavailable.");
-    throw new RequestError(signup ? 422 : 401, signup
-      ? "Could not create an account. Check your email and password or sign in."
-      : "Email or password is incorrect, or your email is awaiting confirmation.");
-  }
+  if (!response.ok) await authFailure(response, signup ? "signup" : "login");
   const result = await response.json();
-  if (!result.access_token) {
-    throw new RequestError(409, "Check your inbox to confirm your account, then sign in.");
-  }
+  if (signup && !result.access_token) return reply(202, { confirmationRequired: true });
+  if (!result.access_token || !result.user) throw new RequestError(503, "Could not start a session. Try signing in again.");
   return reply(signup ? 201 : 200, { user: await profile(result.user) }, {
     "set-cookie": sessionCookie(result.access_token, Math.min(result.expires_in || 3600, 3600)),
   });
+}
+
+async function resendConfirmation(req: Request) {
+  const body = await input(req);
+  const response = await authRequest("resend?redirect_to=" + encodeURIComponent(website + "/login"), {
+    method: "POST", body: JSON.stringify({ type: "signup", email: emailAddress(body.email) }),
+  });
+  if (!response.ok) await authFailure(response, "resend");
+  return reply(202, { confirmationRequired: true });
 }
 
 async function workspace(owner: string) {
@@ -472,6 +504,7 @@ async function handle(req: Request) {
     return reply(200, { user: await authenticatedUser(req), hosted: true });
   }
   if (method === "POST" && (path === "signup" || path === "login")) return await signupOrLogin(req, path === "signup");
+  if (method === "POST" && path === "auth/resend-confirmation") return await resendConfirmation(req);
   const user = await authenticatedUser(req);
   if (!user) throw new RequestError(401, "Sign in to access your workspace.");
   const owner = user.id;
@@ -559,7 +592,10 @@ Deno.serve(async (req) => {
   try {
     return await handle(req);
   } catch (error) {
-    if (error instanceof RequestError) return reply(error.status, { error: error.message });
+    if (error instanceof RequestError) {
+      return reply(error.status, { error: error.message, code: error.code },
+        error.retryAfter === undefined ? {} : { "retry-after": String(error.retryAfter) });
+    }
     console.error("MemoMind request failed", error instanceof Error ? error.name : "Unknown error", error instanceof Error && "code" in error ? error.code : "");
     return reply(500, { error: "MemoMind could not complete this request." });
   }
