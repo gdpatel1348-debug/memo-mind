@@ -1,4 +1,5 @@
 import postgres from "npm:postgres@3.4.9";
+import { Buffer } from "node:buffer";
 
 const database = Deno.env.get("SUPABASE_DB_URL")!;
 const supabase = Deno.env.get("SUPABASE_URL")!;
@@ -365,10 +366,11 @@ async function deleteMeeting(req: Request, owner: string, meeting: string) {
     const [row] = await tx`select revision, audio_path from memomind.meetings
       where owner = ${owner} and id = ${meeting} for update`;
     if (!row) throw new RequestError(404, "Meeting not found.");
-    if (row.audio_path) throw new RequestError(409, "The recording needs to be removed before deleting this meeting.");
     const [token] = await tx`delete from memomind.delete_intents where token_hash = decode(${tokenHash}, 'hex')
       and owner = ${owner} and meeting = ${meeting} and revision = ${row.revision} and expires > now() returning meeting`;
     if (!token) throw new RequestError(422, "Confirm deletion in both steps before continuing.");
+    if (row.audio_path) await tx`insert into memomind.audio_removals (path)
+      values (${row.audio_path}) on conflict do nothing`;
     await tx`delete from memomind.meetings where owner = ${owner} and id = ${meeting}`;
     await tx`insert into memomind.audit (owner, event, ref, reason) values (${owner}, 'Meeting deleted', ${meeting}, ${reason})`;
   });
@@ -437,11 +439,370 @@ async function reviewStatus(owner: string, id: string) {
   return reply(202, { pending: true, job: id });
 }
 
+const audioBucket = "memomind-recordings";
+const audioLimit = 20 * 1024 * 1024;
+const audioType = /^(?:audio\/(?:webm|wav|x-wav|mpeg|mp4|x-m4a|ogg|aac|flac)|video\/webm)(?:;|$)/i;
+const speechLanguages: Record<string, string[]> = {
+  auto: [], en: ["en"], hi: ["hi"], gu: ["gu"], mr: ["mr"], ta: ["ta"],
+  hinglish: ["hi", "en"], gujenglish: ["gu", "en"], marenglish: ["mr", "en"], tamenglish: ["ta", "en"],
+};
+
+function storage(path: string, init: RequestInit = {}) {
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+  return fetch(supabase + "/storage/v1/" + path, {
+    ...init, headers: { apikey: key, authorization: "Bearer " + key, ...init.headers },
+  });
+}
+
+async function signedObject(path: string, upload = false) {
+  const route = upload ? "object/upload/sign/" : "object/sign/";
+  const response = await storage(route + audioBucket + "/" + path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(upload ? {} : { expiresIn: 600 }),
+  });
+  if (!response.ok) throw new RequestError(502, "Private audio storage is temporarily unavailable.");
+  const signed = await response.json();
+  const url = new URL("/storage/v1" + (upload ? signed.url : signed.signedURL), supabase);
+  return url.href;
+}
+
+function languagesFor(key: unknown) {
+  if (key == null || key === "") return [];
+  if (typeof key !== "string" || !Object.hasOwn(speechLanguages, key)) {
+    throw new RequestError(422, "Choose a supported language setting.");
+  }
+  return speechLanguages[key];
+}
+
+async function workerHealth() {
+  const [row] = await sql`select speech_seen_at > now() - interval '45 seconds' as ready, detailed_speech as detailed
+    from memomind.worker_heartbeat where singleton`;
+  return { ready: row?.ready === true, detailed: row?.ready === true && row?.detailed === true };
+}
+
+async function captureConsent(req: Request, owner: string) {
+  const body = await input(req);
+  if (body.granted !== true) throw new RequestError(422, "Confirm participant permission first.");
+  const client = identifier(body.client);
+  const [receipt] = await sql`insert into memomind.capture_consents (owner, household)
+    select ${owner}, id from memomind.households where owner = ${owner} and id = ${client}
+    returning id, recorded_at as recorded`;
+  if (!receipt) throw new RequestError(404, "Household not found.");
+  return reply(201, receipt);
+}
+
+async function prepareSpeechUpload(req: Request, owner: string) {
+  const body = await input(req);
+  const kind = body.kind;
+  if (kind !== "enroll" && kind !== "meeting") throw new RequestError(422, "Choose an audio operation.");
+  if (body.consent !== true) throw new RequestError(422, "Confirm permission to process the audio.");
+  if (!Array.isArray(body.clips) || body.clips.length !== (kind === "enroll" ? 4 : 1)) {
+    throw new RequestError(422, kind === "enroll" ? "Provide four separate voice samples." : "Choose one audio recording.");
+  }
+  const clips = body.clips.map((clip) => {
+    if (!clip || !Number.isSafeInteger(clip.size) || clip.size < 500 || clip.size > audioLimit ||
+        typeof clip.type !== "string" || !audioType.test(clip.type)) {
+      throw new RequestError(422, "Choose a supported audio file up to 20 MiB.");
+    }
+    return { size: clip.size as number, type: clip.type.split(";")[0].toLowerCase() };
+  });
+  const { ready, detailed } = await workerHealth();
+  if (!ready) throw new RequestError(503, "The speech worker is offline. Try again when it is connected.");
+  const id = crypto.randomUUID();
+  const paths = kind === "meeting" ? [owner + "/" + id] : clips.map((_, index) => owner + "/" + id + "/" + index);
+  const args: Record<string, unknown> = { clips };
+  if (kind === "meeting") {
+    const receipt = identifier(body.receipt);
+    const client = identifier(body.client);
+    const [consent] = await sql`select id from memomind.capture_consents where id = ${receipt} and owner = ${owner}
+      and household = ${client} and used_at is null and recorded_at > now() - interval '40 minutes'`;
+    if (!consent) throw new RequestError(422, "Confirm capture consent before uploading.");
+    const channel = text(body.channel, 30);
+    if (!["In person", "Online", "Phone", "Import", "Manual"].includes(channel)) {
+      throw new RequestError(422, "Choose a meeting channel.");
+    }
+    if (body.quality === "detail" && !detailed) throw new RequestError(422, "The detailed model is unavailable.");
+    Object.assign(args, {
+      receipt, client, channel, title: text(body.title, 160), clientName: text(body.clientName, 100, false),
+      languages: languagesFor(body.languages), model: body.quality === "detail" ? "small" : "base",
+    });
+  }
+  await sql.begin(async (tx) => {
+    await tx`select id from memomind.advisers where id = ${owner} for update`;
+    const [count] = await tx`select count(*)::int as total from memomind.speech_jobs
+      where owner = ${owner} and kind in ('enroll','meeting') and created > now() - interval '30 minutes'
+      and status in ('uploading','queued','running')`;
+    if (count.total >= 3) throw new RequestError(429, "Finish the uploads already in progress before starting another.");
+    await tx`insert into memomind.speech_jobs (id, owner, kind, status, args, paths)
+      values (${id}, ${owner}, ${kind}, 'uploading', ${JSON.stringify(args)}::text::jsonb, ${paths})`;
+  });
+  const uploads = await Promise.all(paths.map((path) => signedObject(path, true)));
+  return reply(201, { id, uploads });
+}
+
+async function submitSpeechUpload(owner: string, id: string) {
+  await sql.begin(async (tx) => {
+    const [job] = await tx`select status, paths, args from memomind.speech_jobs
+      where owner = ${owner} and id = ${id} and expires > now() for update`;
+    if (!job) throw new RequestError(404, "This audio upload has expired.");
+    if (job.status !== "uploading") return;
+    const objects = await tx`select name, metadata->>'size' as size from storage.objects
+      where bucket_id = ${audioBucket} and name = any(${job.paths}::text[])`;
+    if (!job.paths.every((path: string, index: number) =>
+      objects.some((object) => object.name === path && Number(object.size) === job.args.clips[index].size))) {
+      throw new RequestError(422, "One or more audio uploads did not finish.");
+    }
+    await tx`update memomind.speech_jobs set status = 'queued' where id = ${id}`;
+  });
+  return reply(202, { id });
+}
+
+async function queueCaption(req: Request, owner: string, params: URLSearchParams) {
+  if (req.headers.get("content-type") !== "application/octet-stream") throw new RequestError(415, "Expected microphone audio.");
+  const receipt = identifier(params.get("receipt"));
+  const start = Number(params.get("start"));
+  const languages = languagesFor(params.get("languages"));
+  if (!params.has("start") || !Number.isSafeInteger(start) || start < 0 || start >= 21 * 60 * 16000) {
+    throw new RequestError(422, "Invalid recording length.");
+  }
+  const pcm = new Uint8Array(await req.arrayBuffer());
+  if (!pcm.length || pcm.length % 2 || pcm.length > 12 * 32000) throw new RequestError(422, "Invalid microphone audio.");
+  const id = crypto.randomUUID();
+  await sql.begin(async (tx) => {
+    const [consent] = await tx`select id from memomind.capture_consents where id = ${receipt} and owner = ${owner}
+      and used_at is null and recorded_at > now() - interval '40 minutes' for update`;
+    if (!consent) throw new RequestError(404, "Active recording consent not found.");
+    const [pending] = await tx`select id from memomind.speech_jobs
+      where owner = ${owner} and kind = 'caption' and status in ('queued','running') and expires > now() limit 1`;
+    if (pending) throw new RequestError(409, "A caption window is already processing.");
+    await tx`insert into memomind.speech_jobs (id, owner, kind, status, args, pcm, expires)
+      values (${id}, ${owner}, 'caption', 'queued', ${JSON.stringify({ start, languages })}::text::jsonb,
+        ${Buffer.from(pcm).toString("base64")}, now() + interval '75 seconds')`;
+  });
+  return reply(202, { id });
+}
+
+async function speechStatus(owner: string, id: string) {
+  const [job] = await sql`select status, result from memomind.speech_jobs where id = ${id} and owner = ${owner} and expires > now()`;
+  if (!job) throw new RequestError(404, "Audio processing expired. Try again.");
+  if (job.status === "failed") throw new RequestError(422, job.result?.error || "Audio processing failed.");
+  return reply(job.status === "complete" ? 200 : 202, job.status === "complete" ? job.result : { pending: true, id });
+}
+
+async function playRecording(req: Request, owner: string, meeting: string) {
+  const row = await findMeeting(owner, meeting);
+  if (!row.audio_path || !audioType.test(row.audio_type ?? "")) throw new RequestError(404, "This record has no audio.");
+  const range = req.headers.get("range");
+  const upstream = await storage("object/authenticated/" + audioBucket + "/" + row.audio_path,
+    { method: req.method, headers: range ? { range } : {} });
+  if (!upstream.ok && upstream.status !== 416) throw new RequestError(502, "The recording is temporarily unavailable.");
+  const mediaHeaders = new Headers({
+    "content-type": row.audio_type, "cache-control": "private, no-store", "x-content-type-options": "nosniff",
+  });
+  for (const name of ["content-range", "content-length", "accept-ranges"]) {
+    const value = upstream.headers.get(name);
+    if (value) mediaHeaders.set(name, value);
+  }
+  return new Response(req.method === "HEAD" ? null : upstream.body, { status: upstream.status, headers: mediaHeaders });
+}
+
+async function queueSpeechRetry(req: Request, owner: string, meeting: string, kind: "reprocess" | "recognize") {
+  const row = await findMeeting(owner, meeting);
+  const body = await input(req);
+  if (row.status !== "review" || row.revision !== body.revision) {
+    throw new RequestError(409, "Reload the draft before processing.");
+  }
+  if (!row.audio_path) throw new RequestError(422, "This draft has no original recording.");
+  if (kind === "recognize" && !row.segments.some((turn: Segment) => turn.start !== null && turn.end !== null)) {
+    throw new RequestError(422, "A timestamped recording is needed.");
+  }
+  if (kind === "recognize") {
+    const [adviser] = await sql`select voice_profile is not null as enrolled from memomind.advisers where id = ${owner}`;
+    if (!adviser?.enrolled) throw new RequestError(422, "Set up your adviser voice profile in Settings first.");
+  }
+  const health = await workerHealth();
+  if (!health.ready) throw new RequestError(503, "The speech worker is offline.");
+  if (body.quality === "detail" && !health.detailed) throw new RequestError(422, "The detailed model is unavailable.");
+  const id = crypto.randomUUID();
+  const args = { meeting, revision: row.revision, languages: languagesFor(body.languages),
+    model: body.quality === "detail" ? "small" : "base" };
+  await sql.begin(async (tx) => {
+    await tx`select id from memomind.advisers where id = ${owner} for update`;
+    const [other] = await tx`select id from memomind.speech_jobs where owner = ${owner}
+      and kind in ('reprocess','recognize') and status in ('queued','running') and expires > now()`;
+    if (other) throw new RequestError(409, "Another recording is already processing.");
+    await tx`insert into memomind.speech_jobs (id, owner, kind, status, args)
+      values (${id}, ${owner}, ${kind}, 'queued', ${JSON.stringify(args)}::text::jsonb)`;
+  });
+  return reply(202, { pending: true, id });
+}
+
+async function takeSpeechJob(req: Request) {
+  const body = await input(req);
+  const live = body.lane === "live";
+  const lease = crypto.randomUUID();
+  const job = await sql.begin(async (tx) => {
+    if (live) {
+      await tx`insert into memomind.worker_heartbeat (singleton, seen_at, speech_seen_at, detailed_speech)
+        values (true, now(), now(), ${body.detailed === true})
+        on conflict (singleton) do update set speech_seen_at = excluded.speech_seen_at, detailed_speech = excluded.detailed_speech`;
+    }
+    const [claimed] = await tx`select j.id, j.owner, j.kind, j.args, j.paths, j.pcm,
+        encode(a.voice_profile, 'hex') as profile
+      from memomind.speech_jobs j join memomind.advisers a on a.id = j.owner
+      where (j.kind = 'caption') = ${live} and j.expires > now() and j.attempts < 3
+        and (j.status = 'queued' or (j.status = 'running' and j.lease_until <= now()))
+      order by j.created limit 1 for update of j skip locked`;
+    if (!claimed) return null;
+    await tx`update memomind.speech_jobs set status = 'running', attempts = attempts + 1,
+      lease = ${lease}, lease_until = now() + make_interval(secs => ${live ? 30 : 300}::int)
+      where id = ${claimed.id}`;
+    return claimed;
+  });
+  if (!job) {
+    if (!live) return reply(200, { job: null });
+    const [active] = await sql`select exists(select 1 from memomind.capture_consents
+      where used_at is null and recorded_at > now() - interval '45 seconds')
+      or exists(select 1 from memomind.speech_jobs
+      where kind = 'caption' and created > now() - interval '25 seconds') as recent`;
+    return reply(200, { job: null, active: active.recent });
+  }
+  const args = job.args;
+  let paths = job.paths;
+  let segments;
+  if (job.kind === "recognize" || job.kind === "reprocess") {
+    const row = await findMeeting(job.owner, args.meeting).catch(() => null);
+    if (!row || row.revision !== args.revision || row.status !== "review") {
+      await sql`update memomind.speech_jobs set status = 'failed', result = '{"error":"The meeting changed. Reload and try again."}'::jsonb
+        where id = ${job.id} and lease = ${lease}`;
+      return reply(200, { job: null });
+    }
+    paths = [row.audio_path];
+    segments = row.segments;
+  }
+  const urls = await Promise.all(paths.map((path: string) => signedObject(path)));
+  return reply(200, { job: { id: job.id, owner: job.owner, kind: job.kind, args, lease, urls, segments,
+    profile: job.kind === "enroll" ? null : job.profile, pcm: job.pcm } });
+}
+
+async function finishSpeechJob(req: Request, id: string) {
+  const body = await input(req, 6 * 1024 * 1024);
+  const lease = identifier(body.lease);
+  const result = body.result as Record<string, unknown> | undefined;
+  await sql.begin(async (tx) => {
+    const [job] = await tx`select * from memomind.speech_jobs
+      where id = ${id} and lease = ${lease} and status = 'running' and lease_until > now() and expires > now() for update`;
+    if (!job) throw new RequestError(409, "This speech job is no longer assigned.");
+    const { owner, kind, args } = job;
+    let outcome: Record<string, unknown> = { id };
+    let status = "complete";
+    if (!result || body.failed === true) {
+      status = "failed";
+      outcome = { error: kind === "enroll"
+        ? "Voice enrollment failed. Choose four distinct samples with clear speech of 2–20 seconds each."
+        : "Audio processing failed. Check that the file contains clear speech and try again." };
+    } else if (kind === "enroll") {
+      if (typeof result.profile !== "string" || result.profile.length < 64 || result.profile.length > 128000 ||
+          result.profile.length % 2 || !/^[a-f0-9]+$/.test(result.profile)) {
+        throw new RequestError(422, "Invalid voice profile.");
+      }
+      await tx`update memomind.advisers set voice_profile = decode(${result.profile}, 'hex') where id = ${owner}`;
+      await tx`insert into memomind.audit (owner, event) values (${owner}, 'Voice profile enrolled')`;
+      outcome = { enrolled: true };
+    } else if (kind === "caption") {
+      const offset = Math.round(args.start * 1000 / 16000);
+      outcome = { segments: transcript(result.segments, true).map((turn) => ({
+        ...turn, start: (turn.start ?? 0) + offset, end: (turn.end ?? 0) + offset,
+      })) };
+    } else {
+      if (kind === "meeting") {
+        const segments = transcript(result.segments, true);
+        if (typeof result.digest !== "string" || !/^[a-f0-9]{64}$/.test(result.digest)) {
+          throw new RequestError(422, "Invalid recording digest.");
+        }
+        const [consent] = await tx`update memomind.capture_consents set used_at = now()
+          where id = ${args.receipt} and owner = ${owner} and household = ${args.client} and used_at is null
+          returning recorded_at`;
+        if (!consent) throw new RequestError(409, "This capture consent was already used.");
+        await tx`insert into memomind.meetings
+          (id, owner, household, consent_id, title, channel, client_name, consent_recorded_at, digest, segments, audio_path, audio_type, speech_spans)
+          values (${id}, ${owner}, ${args.client}, ${args.receipt}, ${args.title}, ${args.channel},
+            ${args.clientName || null}, ${consent.recorded_at}, ${result.digest}, ${JSON.stringify(segments)}::text::jsonb,
+            ${job.paths[0]}, ${args.clips[0].type}, ${JSON.stringify(result.spans ?? [])}::text::jsonb)`;
+        await tx`insert into memomind.sources (meeting, owner, segments)
+          values (${id}, ${owner}, ${JSON.stringify(segments)}::text::jsonb)`;
+        await tx`insert into memomind.audit (owner, event, ref)
+          values (${owner}, 'Consent recorded', ${id}), (${owner}, 'Evidence captured', ${id})`;
+      } else {
+        const [row] = await tx`select segments, revision, status from memomind.meetings
+          where owner = ${owner} and id = ${args.meeting} for update`;
+        if (!row || row.revision !== args.revision || row.status !== "review") {
+          status = "failed";
+          outcome = { error: "The meeting changed. Reload and try again." };
+        } else if (kind === "recognize") {
+          const roles = result.roles;
+          if (!Array.isArray(roles) || roles.length !== row.segments.length) throw new RequestError(422, "Invalid speaker result.");
+          let changed = 0;
+          const segments = row.segments.map((turn: Segment, index: number) => {
+            if (turn.review || turn.role !== "unconfirmed" || !["adviser", "client"].includes(roles[index])) return turn;
+            changed++;
+            return { ...turn, role: roles[index] };
+          });
+          if (changed) {
+            await tx`update memomind.meetings set segments = ${JSON.stringify(segments)}::text::jsonb, revision = revision + 1
+              where id = ${args.meeting} and owner = ${owner}`;
+            await tx`insert into memomind.audit (owner, event, ref) values (${owner}, 'Speaker suggestions refreshed', ${args.meeting})`;
+          }
+          outcome = { id: args.meeting, changed };
+        } else {
+          const segments = transcript(result.segments, true);
+          await tx`update memomind.meetings set segments = ${JSON.stringify(segments)}::text::jsonb,
+            speech_spans = ${JSON.stringify(result.spans ?? [])}::text::jsonb, revision = revision + 1
+            where id = ${args.meeting} and owner = ${owner}`;
+          await tx`insert into memomind.audit (owner, event, ref) values (${owner}, 'Recording transcribed again', ${args.meeting})`;
+          outcome = { id: args.meeting };
+        }
+      }
+    }
+    if (kind === "enroll" || status === "failed") {
+      for (const path of job.paths) await tx`insert into memomind.audio_removals (path) values (${path}) on conflict do nothing`;
+    }
+    await tx`update memomind.speech_jobs set status = ${status}, pcm = null, lease = null, lease_until = null,
+      result = ${JSON.stringify(outcome)}::text::jsonb where id = ${id}`;
+  });
+  return reply(200, { ok: true });
+}
+
+async function sweepAudio() {
+  await sql.begin(async (tx) => {
+    await tx`update memomind.speech_jobs set status = 'failed', pcm = null, lease = null
+      where status = 'running' and lease_until <= now() and attempts >= 3`;
+    await tx`insert into memomind.audio_removals (path)
+      select unnest(paths) from memomind.speech_jobs where expires <= now()
+        and (kind <> 'meeting' or status <> 'complete') on conflict do nothing`;
+    await tx`delete from memomind.speech_jobs where expires <= now()`;
+  });
+  const due = await sql`select path from memomind.audio_removals where delete_after <= now() limit 50`;
+  if (due.length) {
+    const paths = due.map((row) => row.path);
+    const removed = await storage("object/" + audioBucket, { method: "DELETE",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ prefixes: paths }) });
+    if (!removed.ok) throw new RequestError(502, "Private audio cleanup will retry.");
+    await sql`delete from memomind.audio_removals where path = any(${paths}::text[])`;
+  }
+  return reply(200, { ok: true });
+}
+
 async function workerRequest(req: Request, path: string) {
   const auth = /^Bearer ([0-9a-f]{64})$/i.exec(req.headers.get("authorization") ?? "")?.[1];
   if (!auth || !workerTokenHash || await digest(auth) !== workerTokenHash) {
     throw new RequestError(401, "Worker credentials required.");
   }
+  if (path === "worker/speech-claim") return await takeSpeechJob(req);
+  if (path === "worker/audio-sweep") return await sweepAudio();
+  const speechJob = /^worker\/speech-complete\/([^/]+)$/.exec(path);
+  if (speechJob) return await finishSpeechJob(req, identifier(speechJob[1]));
   if (path === "worker/claim") {
     const lease = crypto.randomUUID();
     const job = await sql.begin(async (tx) => {
@@ -500,7 +861,7 @@ async function handle(req: Request) {
   const path = url.pathname.replace(/^\/(?:functions\/v1\/)?memomind(?:\/|$)/, "");
   const method = req.method;
   if (method === "POST" && path.startsWith("worker/")) return await workerRequest(req, path);
-  if (method !== "GET" && req.headers.get("origin") !== website) {
+  if (method !== "GET" && method !== "HEAD" && req.headers.get("origin") !== website) {
     throw new RequestError(403, "Open MemoMind from its configured address.");
   }
   if (path === "session" && method === "GET") {
@@ -518,19 +879,44 @@ async function handle(req: Request) {
   }
   if (path === "workspace" && method === "GET") return reply(200, await workspace(owner));
   if (path === "health" && method === "GET") {
-    return reply(200, { status: "ok", database: "supabase", speech: "setup", detailed: false, voice: false });
+    const health = await workerHealth();
+    return reply(200, { status: "ok", database: "supabase", speech: health.ready ? "ready" : "offline",
+      detailed: health.detailed, voice: health.ready });
+  }
+  if (path === "consent" && method === "POST") return await captureConsent(req, owner);
+  if (path === "live-caption" && method === "POST") return await queueCaption(req, owner, url.searchParams);
+  if (path === "audio-uploads" && method === "POST") return await prepareSpeechUpload(req, owner);
+  const upload = /^audio-uploads\/([^/]+)$/.exec(path);
+  if (upload && method === "POST") return await submitSpeechUpload(owner, identifier(upload[1]));
+  const audioJob = /^speech-jobs\/([^/]+)$/.exec(path);
+  if (audioJob && method === "GET") return await speechStatus(owner, identifier(audioJob[1]));
+  if (path === "voice" && method === "DELETE") {
+    await sql.begin(async (tx) => {
+      const cancelled = await tx`update memomind.speech_jobs set status = 'failed', lease = null,
+          result = '{"error":"Voice enrollment cancelled."}'::jsonb
+        where owner = ${owner} and kind = 'enroll' and status in ('uploading','queued','running') returning paths`;
+      for (const job of cancelled) {
+        for (const path of job.paths) await tx`insert into memomind.audio_removals (path) values (${path}) on conflict do nothing`;
+      }
+      await tx`update memomind.advisers set voice_profile = null where id = ${owner}`;
+      await tx`insert into memomind.audit (owner, event) values (${owner}, 'Voice profile deleted')`;
+    });
+    return reply(200, { ok: true });
   }
   if (path === "meetings" && method === "POST") return await createMeeting(req, owner);
   const job = /^jobs\/([^/]+)$/.exec(path);
   if (job && method === "GET") return await reviewStatus(owner, identifier(job[1]));
   const followup = /^actions\/([^/]+)\/approve$/.exec(path);
   if (followup && method === "POST") return await approveFollowup(req, owner, identifier(followup[1]));
-  const match = /^meetings\/([^/]+)(?:\/(review|delete-intent|export|agentic-review))?$/.exec(path);
+  const match = /^meetings\/([^/]+)(?:\/(audio|review|delete-intent|export|agentic-review|reprocess|recognize-speakers))?$/.exec(path);
   if (match) {
     const meeting = identifier(match[1]);
     const action = match[2];
     if (!action && method === "GET") return reply(200, await detail(owner, meeting));
     if (!action && method === "DELETE") return await deleteMeeting(req, owner, meeting);
+    if (action === "audio" && (method === "GET" || method === "HEAD")) return await playRecording(req, owner, meeting);
+    if (action === "reprocess" && method === "POST") return await queueSpeechRetry(req, owner, meeting, "reprocess");
+    if (action === "recognize-speakers" && method === "POST") return await queueSpeechRetry(req, owner, meeting, "recognize");
     if (action === "review" && method === "POST") return await saveReview(req, owner, meeting);
     if (action === "delete-intent" && method === "POST") return await deleteIntent(req, owner, meeting);
     if (action === "agentic-review" && method === "POST") return await queueReview(req, owner, meeting);

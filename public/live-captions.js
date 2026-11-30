@@ -39,7 +39,18 @@ export async function openCaptions(stream, {receipt,languages,onCaption,onDelay}
         method:'POST',body:pcm.buffer,headers:{'content-type':'application/octet-stream'},signal:controller.signal
       });
       if(!result.ok) throw new Error('Live captions paused.');
-      const {segments}=await result.json();
+      let response=await result.json();
+      if(result.status===202){
+        const deadline=Date.now()+28000;
+        while(response.pending||!response.segments){
+          if(closed||Date.now()>=deadline) throw new Error('Live captions timed out.');
+          await new Promise(resolve=>setTimeout(resolve,700));
+          const state=await fetch('/api/v1/speech-jobs/'+response.id,{signal:controller.signal});
+          if(!state.ok) throw new Error('Live captions paused.');
+          response=await state.json();
+        }
+      }
+      const {segments}=response;
       if(!closed) onCaption(segments);
     }).catch(()=>{if(!closed){failed=true;onDelay();}}).finally(()=>pending--);
   }
