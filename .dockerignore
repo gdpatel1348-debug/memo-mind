@@ -1,0 +1,6 @@
+**
+!public/
+!public/**
+!scripts/
+!scripts/**
+scripts/__pycache__/

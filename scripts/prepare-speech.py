@@ -1,10 +1,12 @@
 from hashlib import sha256
+from os import environ
 from pathlib import Path
 import tarfile
 from urllib.request import urlopen
 from faster_whisper import WhisperModel
 
-root = Path(".local")
+root = Path(environ.get("MEMOMIND_MODELS_DIR", ".local"))
+root.mkdir(parents=True, exist_ok=True)
 release = "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
 
 def download(path, url, digest):

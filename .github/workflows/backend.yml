@@ -1,0 +1,50 @@
+name: Verify hosted backend
+
+on:
+  push:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - public/**
+      - scripts/**
+      - .github/workflows/backend.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - run: docker build --tag memomind-backend .
+      - name: Verify database, speech models, and HTTPS session
+        run: |
+          docker run --detach --name memomind-backend \
+            --publish 127.0.0.1:3000:3000 \
+            --env MEMOMIND_HTTPS_ORIGIN=https://workspace.example.test \
+            --env MEMOMIND_UPSTREAM_ORIGIN=https://backend.example.test \
+            memomind-backend
+          health=$(curl --fail --silent --show-error --retry 15 --retry-connrefused \
+            -H 'Host: backend.example.test' http://127.0.0.1:3000/api/v1/health)
+          jq -e '.status == "ok" and .speech == "ready" and .detailed and .voice' <<< "$health"
+          curl --fail --silent --show-error \
+            -H 'Host: backend.example.test' -H 'Origin: https://workspace.example.test' \
+            -H 'Content-Type: application/json' --dump-header headers.txt --output signup.json \
+            --data '{"name":"CI smoke test","email":"smoke@example.test","password":"local-fixture-only-1942"}' \
+            http://127.0.0.1:3000/api/v1/signup
+          jq -e '.user.email == "smoke@example.test"' signup.json
+          rg -i '^set-cookie: mm_session=.*; Secure' headers.txt
+          session=$(sed -nE 's/^[sS]et-[cC]ookie: (mm_session=[0-9a-f]+);.*/\1/p' headers.txt)
+          test -n "$session"
+          docker restart memomind-backend
+          curl --fail --silent --show-error --retry 15 --retry-connrefused \
+            -H 'Host: backend.example.test' -H "Cookie: $session" \
+            http://127.0.0.1:3000/api/v1/workspace | jq -e '.meetings == [] and .clients == []'
+          docker exec memomind-backend /opt/memomind/python/bin/python \
+            scripts/speech.py transcribe /opt/memomind/models/speaker.onnx base public/samples/review.wav \
+            | jq -e '.segments | length > 0'
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs memomind-backend || true

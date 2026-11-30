@@ -12,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const local = resolve(process.env.MEMOMIND_DATA_DIR || join(root,'.local'));
+const models = resolve(process.env.MEMOMIND_MODELS_DIR || local);
 const port = Number(process.argv[2] || process.env.PORT || 3000);
+const bindAddress = process.env.MEMOMIND_BIND_ADDRESS || '127.0.0.1';
 const origin = 'http://localhost:' + port;
 const configuredOrigin=process.env.MEMOMIND_HTTPS_ORIGIN;
 const siteOrigin=configuredOrigin?new URL(configuredOrigin):new URL(origin);
@@ -25,9 +27,9 @@ if(upstream&&(!configuredOrigin||upstream.protocol!=='https:'||upstream.origin!=
   throw new Error('MEMOMIND_UPSTREAM_ORIGIN requires MEMOMIND_HTTPS_ORIGIN and must be a bare HTTPS origin.');
 }
 const sessionLifetime=8*60*60;
-const python = process.env.MEMOMIND_PYTHON || join(local, process.platform === 'win32' ? 'speech/Scripts/python.exe' : 'speech/bin/python');
+const python = process.env.MEMOMIND_PYTHON || join(models, process.platform === 'win32' ? 'speech/Scripts/python.exe' : 'speech/bin/python');
 const speechModel = process.env.MEMOMIND_WHISPER_MODEL || 'base';
-const voiceModel = join(local,'speaker.onnx');
+const voiceModel = join(models,'speaker.onnx');
 await mkdir(local,{recursive:true});
 const keyFile = join(local,'media.key');
 try {await writeFile(keyFile,randomBytes(32),{flag:'wx',mode:0o600});} catch(e) {if(e.code !== 'EEXIST') throw e;}
@@ -141,7 +143,7 @@ function generateActions(user,ref,segments,note) {
     run('INSERT INTO actions VALUES (?,?,?,?,?,?,?,?,?,?)',id(),user,ref,isVideo?'video':'email',subject,message,link,'draft',quote,now());
   }
 }
-async function speechReady() {return Boolean(await stat(python).catch(()=>null) && await stat(join(local,'asr.ready')).catch(()=>null));}
+async function speechReady() {return Boolean(await stat(python).catch(()=>null) && await stat(join(models,'asr.ready')).catch(()=>null));}
 let speechActive=false;
 async function speech(operation,clips,profile=null,languages=[],model=speechModel,{timings,timeout=240000}={}) {
   if(speechActive) fail(409,'Another recording is processing. Try again shortly.');
@@ -199,7 +201,7 @@ async function recognizeSpeakers(user,bytes,segments,timeout) {
 }
 async function chooseModel(quality) {
   if(!quality||quality==='standard') return speechModel;
-  if(quality==='detail'&&await stat(join(local,'asr-small.ready')).catch(()=>null)) return 'small';
+  if(quality==='detail'&&await stat(join(models,'asr-small.ready')).catch(()=>null)) return 'small';
   fail(422,'Choose an installed speech model.');
 }
 const liveSessions=new Map(), deleteRequests=new Map();
@@ -265,7 +267,7 @@ function media(res,req,bytes,type) {
 async function api(req,res,url) {
   const p=url.pathname,m=req.method;
   if(m!=='GET'&&m!=='HEAD'&&req.headers.origin!==siteOrigin.origin) fail(403,'Open MemoMind from its configured address.');
-  if(p==='/api/v1/health'&&m==='GET') return send(res,200,{status:'ok',database:'local',speech:await speechReady()?'ready':'setup',speechModel,detailed: Boolean(await stat(join(local,'asr-small.ready')).catch(()=>null)),voice: Boolean(await stat(voiceModel).catch(()=>null))});
+  if(p==='/api/v1/health'&&m==='GET') return send(res,200,{status:'ok',database:'local',speech:await speechReady()?'ready':'setup',speechModel,detailed: Boolean(await stat(join(models,'asr-small.ready')).catch(()=>null)),voice: Boolean(await stat(voiceModel).catch(()=>null))});
   if(p==='/api/v1/session'&&m==='GET') return send(res,200,{user:session(req)||null});
   if((p==='/api/v1/signup'||p==='/api/v1/login')&&m==='POST') {
     limitAuth('auth:all',30);
@@ -280,7 +282,10 @@ async function api(req,res,url) {
       if(user) fail(409,'This email already has an account.');
       const name=clean(data.name,100),{salt,passwordHash}=await hashPassword(password);
       user={id:id(),name,email};
-      try{txn(()=>{run('INSERT INTO users (id,email,name,salt,password) VALUES (?,?,?,?,?)',user.id,email,name,salt,passwordHash);sample(user.id);});}
+      try{txn(()=>{
+        run('INSERT INTO users (id,email,name,salt,password) VALUES (?,?,?,?,?)',user.id,email,name,salt,passwordHash);
+        if(!configuredOrigin) sample(user.id);
+      });}
       catch(e){if(find('SELECT id FROM users WHERE email=?',email)) fail(409,'This email already has an account.');throw e;}
     } else {
       if(!await verifyPassword(password,user)) fail(401,'Email or password is incorrect.');
@@ -521,7 +526,7 @@ async function api(req,res,url) {
       const cached=find('SELECT result FROM meeting_agent_reviews WHERE meeting=? AND source_digest=?',ref,digest);
       const prior=cached?readable(cached.result):null;
       if(prior?.format===3&&prior.engine==='local-model') return send(res,200,{review:prior});
-      const review=await reviewMeeting(segments,join(local,'review'));
+      const review=await reviewMeeting(segments,join(models,'review'));
       txn(()=>{
         if(hash(meeting(user,ref).segments)!==digest) fail(409,'The transcript changed while the review was generating. Try again.');
         run('INSERT INTO meeting_agent_reviews VALUES (?,?,?) ON CONFLICT(meeting) DO UPDATE SET source_digest=excluded.source_digest,result=excluded.result',ref,digest,JSON.stringify(review));
@@ -602,4 +607,4 @@ createServer(async(req,res)=>{
     if(status===500) console.error('Local request failed:',error.code||error.name);
     if(!res.headersSent) send(res,status,{error:status===500?'MemoMind could not complete this request.':error.message});
   }
-}).listen(port,'127.0.0.1',async()=>{console.log('MemoMind is ready at '+origin);if(await speechReady()) captions.warm().catch(()=>{});});
+}).listen(port,bindAddress,async()=>{console.log('MemoMind is ready at '+siteOrigin.origin);if(await speechReady()) captions.warm().catch(()=>{});});

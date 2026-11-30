@@ -79,3 +79,9 @@ In Settings, Change password verifies the current password and signs the account
 ## Vercel frontend build
 
 The root `vercel.ts` selects the Other framework preset. Use the repository root as the Vercel Root Directory. Set the Vercel build variable `MEMOMIND_BACKEND_ORIGIN` to the backend proxy's HTTPS address to route the whole app, including API requests, through the same Vercel domain. A build without this variable displays the connection status.
+
+## Linux backend image
+
+Build the `Dockerfile` on a Linux x64 container host. The image includes the Python speech runtime, both Whisper models, speaker models, and the same Qwen review model used locally. Use one replica and mount a durable directory writable by UID 1000 at `/var/lib/memomind`. The service listens on the host-provided `PORT`, defaulting to 3000. Use a TCP health check or send requests to `/api/v1/health` with the configured upstream Host header.
+
+Set `MEMOMIND_HTTPS_ORIGIN` and `MEMOMIND_UPSTREAM_ORIGIN` on the container and `MEMOMIND_BACKEND_ORIGIN` on Vercel as described above. In HTTPS mode, new accounts begin with an empty workspace. The backend build check starts a fresh container, verifies signup and session persistence, and processes the included synthetic audio fixture.
