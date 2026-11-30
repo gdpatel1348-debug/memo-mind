@@ -26,7 +26,7 @@ jobs:
             --env MEMOMIND_HTTPS_ORIGIN=https://workspace.example.test \
             --env MEMOMIND_UPSTREAM_ORIGIN=https://backend.example.test \
             memomind-backend
-          health=$(curl --fail --silent --show-error --retry 15 --retry-connrefused \
+          health=$(curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 1 \
             -H 'Host: backend.example.test' http://127.0.0.1:3000/api/v1/health)
           jq -e '.status == "ok" and .speech == "ready" and .detailed and .voice' <<< "$health"
           curl --fail --silent --show-error \
@@ -35,16 +35,20 @@ jobs:
             --data '{"name":"CI smoke test","email":"smoke@example.test","password":"local-fixture-only-1942"}' \
             http://127.0.0.1:3000/api/v1/signup
           jq -e '.user.email == "smoke@example.test"' signup.json
-          rg -i '^set-cookie: mm_session=.*; Secure' headers.txt
+          grep -qi '^set-cookie: mm_session=.*; Secure' headers.txt
           session=$(sed -nE 's/^[sS]et-[cC]ookie: (mm_session=[0-9a-f]+);.*/\1/p' headers.txt)
           test -n "$session"
           docker restart memomind-backend
-          curl --fail --silent --show-error --retry 15 --retry-connrefused \
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 1 \
             -H 'Host: backend.example.test' -H "Cookie: $session" \
             http://127.0.0.1:3000/api/v1/workspace | jq -e '.meetings == [] and .clients == []'
           docker exec memomind-backend /opt/memomind/python/bin/python \
             scripts/speech.py transcribe /opt/memomind/models/speaker.onnx base public/samples/review.wav \
             | jq -e '.segments | length > 0'
+          docker exec memomind-backend /opt/memomind/models/review/runtime/llama-completion \
+            -m /opt/memomind/models/review/model.gguf -p 'The meeting covered' \
+            -n 8 -c 256 -t 2 --no-conversation --no-display-prompt --simple-io > review.txt
+          test -s review.txt
       - name: Show container logs on failure
         if: failure()
         run: docker logs memomind-backend || true
